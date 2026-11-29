@@ -1,8 +1,11 @@
 # Raspberry Pi 3B boot config for Cheryl's iPhone.
 # Based on Buildroot board/raspberrypi/config_3.txt.
 
-start_file=start.elf
-fixup_file=fixup.dat
+# Cut-down GPU firmware (BR2_PACKAGE_RPI_FIRMWARE_VARIANT_PI_CD). This Pi is
+# headless, so it drops camera/video support and frees RAM for the router.
+start_file=start_cd.elf
+fixup_file=fixup_cd.dat
+gpu_mem=16
 
 kernel=zImage
 
@@ -10,7 +13,6 @@ kernel=zImage
 boot_delay=0
 disable_splash=1
 disable_overscan=1
-gpu_mem_1024=64
 
 # UART0 on the GPIO header for a serial console (ttyAMA0)
 dtoverlay=miniuart-bt

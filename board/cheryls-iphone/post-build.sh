@@ -1,0 +1,24 @@
+#!/bin/sh
+# Post-build fixups for Cheryl's iPhone. Runs after Buildroot's own
+# board/raspberrypi3/post-build.sh. $1 is the target directory.
+set -eu
+
+TARGET="$1"
+
+# Hot-plugged MT7612U adapters start in CD-ROM mode (0e8d:2870).
+# mdev runs the switch script when one appears. Buildroot installs its
+# own mdev.conf, so append our rule instead of replacing the file.
+RULE='$PRODUCT=e8d/2870/.* root:root 0660 @/usr/sbin/mt7612u-modeswitch'
+if [ -f "$TARGET/etc/mdev.conf" ] && ! grep -qF 'mt7612u-modeswitch' "$TARGET/etc/mdev.conf"; then
+	# Must come before any catch-all rule, so put it first.
+	{ echo "# MT7612U: switch from CD-ROM to Wi-Fi mode"; echo "$RULE"; cat "$TARGET/etc/mdev.conf"; } \
+		> "$TARGET/etc/mdev.conf.new"
+	mv "$TARGET/etc/mdev.conf.new" "$TARGET/etc/mdev.conf"
+fi
+
+# Warn early if the adapter firmware did not make it into the image.
+for fw in mt7662.bin mt7662_rom_patch.bin; do
+	if [ ! -e "$TARGET/lib/firmware/$fw" ] && [ ! -e "$TARGET/lib/firmware/mediatek/$fw" ]; then
+		echo "WARNING: $fw missing from /lib/firmware; mt76x2u will not load" >&2
+	fi
+done

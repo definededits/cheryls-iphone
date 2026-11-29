@@ -1,0 +1,19 @@
+#!/bin/sh
+# Switch every MT7612U adapter still in CD-ROM mode (0e8d:2870) to
+# Wi-Fi mode (0e8d:7612). Called at boot and by mdev on hotplug.
+# Safe to run repeatedly: it does nothing when no adapter needs it.
+
+CONF=/etc/usb_modeswitch.d/mt7612u.conf
+
+for dev in /sys/bus/usb/devices/*; do
+	[ -f "$dev/idVendor" ] || continue
+	[ "$(cat "$dev/idVendor")" = "0e8d" ] || continue
+	[ "$(cat "$dev/idProduct")" = "2870" ] || continue
+	bus=$(cat "$dev/busnum")
+	num=$(cat "$dev/devnum")
+	logger -t mt7612u "switching adapter on bus $bus device $num"
+	usb_modeswitch -b "$bus" -g "$num" -v 0x0e8d -p 0x2870 -c "$CONF" -Q || \
+		logger -t mt7612u "usb_modeswitch failed on bus $bus device $num"
+done
+
+exit 0

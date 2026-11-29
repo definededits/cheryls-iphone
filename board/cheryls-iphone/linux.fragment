@@ -1,0 +1,24 @@
+# Router additions on top of bcm2709_defconfig.
+# Most of these are already =m upstream; listing them keeps them from
+# disappearing if the base defconfig changes.
+
+# MT7612U adapters
+CONFIG_CFG80211=m
+CONFIG_MAC80211=m
+CONFIG_MT76x2U=m
+
+# NAT and firewall (nftables)
+CONFIG_NF_TABLES=m
+CONFIG_NF_TABLES_INET=y
+CONFIG_NFT_CT=m
+CONFIG_NFT_NAT=m
+CONFIG_NFT_MASQ=m
+CONFIG_NFT_REDIR=m
+CONFIG_NFT_REJECT=m
+
+# CAKE, plus IFB for shaping downloads
+CONFIG_NET_SCH_CAKE=m
+CONFIG_NET_SCH_INGRESS=m
+CONFIG_NET_CLS_ACT=y
+CONFIG_NET_ACT_MIRRED=m
+CONFIG_IFB=m

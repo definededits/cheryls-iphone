@@ -1,0 +1,16 @@
+# Raspberry Pi 3B boot config for Cheryl's iPhone.
+# Based on Buildroot board/raspberrypi/config_3.txt.
+
+start_file=start.elf
+fixup_file=fixup.dat
+
+kernel=zImage
+
+# Faster, headless boot
+boot_delay=0
+disable_splash=1
+disable_overscan=1
+gpu_mem_1024=64
+
+# UART0 on the GPIO header for a serial console (ttyAMA0)
+dtoverlay=miniuart-bt

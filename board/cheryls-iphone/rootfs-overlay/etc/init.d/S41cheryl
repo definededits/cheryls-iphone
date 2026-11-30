@@ -1,0 +1,22 @@
+#!/bin/sh
+# Bring up the router: LAN bridge, DHCP/DNS, firewall, access point,
+# uplink, CAKE and captive portal detection. See /usr/sbin/cheryl.
+
+case "$1" in
+	start)
+		printf "Starting router: "
+		/usr/sbin/cheryl start && echo "OK" || echo "FAIL"
+		;;
+	stop)
+		printf "Stopping router: "
+		/usr/sbin/cheryl stop
+		echo "OK"
+		;;
+	restart|reload)
+		/usr/sbin/cheryl restart
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+		;;
+esac

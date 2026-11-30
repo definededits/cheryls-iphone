@@ -1,0 +1,16 @@
+#!/bin/sh
+# DHCP hook for the lab phone (runs inside the "phone" namespace).
+case "$1" in
+	deconfig)
+		ip addr flush dev "$interface"
+		ip link set "$interface" up
+		rm -f /run/lab/phone.state
+		;;
+	bound|renew)
+		ip addr flush dev "$interface"
+		ip addr add "$ip/$mask" dev "$interface"
+		for r in $router; do ip route replace default via "$r" dev "$interface"; break; done
+		printf "PHONE_IP='%s'\nPHONE_GW='%s'\nPHONE_DNS='%s'\n" "$ip" "$router" "$(echo $dns)" > /run/lab/phone.state
+		;;
+esac
+exit 0

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Answer any HTTP request with a redirect to the portal login page, the way
+# most hotel portals do before you sign in. Run by `nc -ll -e`.
+cr=$(printf '\r')
+while IFS= read -r line; do
+	line=${line%"$cr"}
+	[ -z "$line" ] && break
+done
+printf 'HTTP/1.1 302 Found\r\nLocation: http://10.88.0.1/login.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'

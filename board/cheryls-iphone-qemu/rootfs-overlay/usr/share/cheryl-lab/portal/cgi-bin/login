@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fake hotel portal login: authorize the MAC address the request came from,
+# exactly like a real portal sees the router's uplink MAC through NAT.
+mac=$(awk -v ip="$REMOTE_ADDR" '$1 == ip { print $4 }' /proc/net/arp)
+if [ -n "$mac" ] && nft add element ip portal authed "{ $mac }"; then
+	logger -t lab-hotel "authorized $mac ($REMOTE_ADDR)"
+	msg="You're online"
+else
+	msg="Login failed"
+fi
+printf 'Content-Type: text/html\r\n\r\n<html><body><h1>%s</h1><p>%s</p></body></html>\n' "$msg" "$mac"

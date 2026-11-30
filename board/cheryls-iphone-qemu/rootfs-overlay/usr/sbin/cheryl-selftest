@@ -1,0 +1,186 @@
+#!/bin/sh
+# End-to-end self-test for the QEMU image. scripts/qemu-test.sh boots the
+# image three times on the same disk:
+#
+#   stage 1  fresh image: AP, phone, portal, login, MAC clone, CAKE,
+#            WPA2 uplink, LAN readdressing, settings changes
+#   stage 2  after a reboot: settings and saved networks persisted, uplink
+#            rejoins on its own; then factory reset
+#   stage 3  after the reset: back to defaults
+#
+# Prints "PASS: ..." / "FAIL: ..." lines and a final
+# "SELFTEST STAGE n RESULT pass=X fail=Y".
+
+. /usr/lib/cheryl/common.sh
+
+STAGE=${1:-1}
+PASSN=0
+FAILN=0
+P="ip netns exec phone"
+API=http://127.0.0.1/cgi-bin/api
+
+pass() { PASSN=$((PASSN + 1)); echo "PASS: $*"; }
+fail() { FAILN=$((FAILN + 1)); echo "FAIL: $*"; }
+
+# check NAME COMMAND...: pass if the command succeeds
+check() {
+	name=$1
+	shift
+	if "$@" > /dev/null 2>&1; then pass "$name"; else fail "$name"; fi
+}
+
+# within SECONDS NAME COMMAND...: pass once the command succeeds
+within() {
+	secs=$1
+	name=$2
+	shift 2
+	n=0
+	while [ $n -lt "$secs" ]; do
+		if "$@" > /dev/null 2>&1; then
+			pass "$name (${n}s)"
+			return 0
+		fi
+		sleep 1
+		n=$((n + 1))
+	done
+	fail "$name (gave up after ${secs}s)"
+	return 1
+}
+
+api_get() { wget -q -T 20 -O - "$API?action=$1"; }
+api_post() { # api_post ACTION [k=v&k=v]
+	wget -q -T 20 -O - --header 'Content-Type: application/x-cheryl' \
+		--post-data "action=$1${2:+&$2}" "$API"
+}
+
+up_addr() { sed -n "s/^UP_ADDR='\(.*\)'/\1/p" "$RUN/uplink.state" 2>/dev/null; }
+portal_is() { [ "$(cheryl portal check)" = "$1" ]; }
+phone_ip() { sed -n "s/^PHONE_IP='\(.*\)'/\1/p" /run/lab/phone.state 2>/dev/null; }
+phone_get() { $P wget -q -T 8 -O - "$1" 2>/dev/null; }
+wpa_state() { wpa_cli -p "$WPA_CTRL" -i wlan1 status 2>/dev/null | sed -n 's/^wpa_state=//p'; }
+mac_now() { cat /sys/class/net/wlan1/address; }
+
+# Conditions used with check/within
+t_ro_root() { ! touch /.rw-test 2> /dev/null; }
+t_data_ext4() { grep -q ' /data ext4 rw' /proc/mounts; }
+t_roles() { . "$RUN/roles"; [ "$AP_IF" = wlan0 ] && [ "$UP_IF" = wlan1 ]; }
+t_ap_5ghz() { iw dev wlan0 info | grep -q 'channel 36' && iw dev wlan0 info | grep -q 'type AP'; }
+t_ap_80mhz() { iw dev wlan0 info | grep -q 'width: 80 MHz'; }
+t_nft() { nft list table inet cheryl | grep -q masquerade; }
+t_ttl() { nft list table inet cheryl | grep -q 'ip ttl set 64'; }
+t_cake_up() { tc qdisc show dev wlan1 | grep -q 'cake'; }
+t_cake_down() { tc qdisc show dev "$IFB" | grep -q 'cake'; }
+t_status() { api_get status | grep -q '"hostname":"cheryls-iphone"'; }
+t_phone_lan() { case "$(phone_ip)" in "$1".*) true ;; *) false ;; esac; }
+t_lease() { grep -q lab-phone "$RUN/dnsmasq.leases"; }
+t_phone_dns() { $P nslookup cheryl.lan "$1" | grep -q "Address.*$1"; }
+t_scan() { api_get scan > /run/lab/scan.json && grep -q '"Lab-Hotel"' /run/lab/scan.json && grep -q '"Lab-Ship"' /run/lab/scan.json; }
+t_joined() { [ "$(wpa_state)" = COMPLETED ] && case "$(up_addr)" in "$1".*) true ;; *) false ;; esac; }
+t_portal_url() { . "$RUN/portal.state"; [ "$STATE" = portal ] && case "$PORTAL_URL" in *10.88.0.1*) true ;; *) false ;; esac; }
+t_phone_sees_portal() { phone_get http://203.0.113.10/hotspot-detect.html | grep -q 'Lab Hotel'; }
+t_phone_online() { phone_get http://203.0.113.10/hotspot-detect.html | grep -q 'Success'; }
+t_phone_login() { phone_get http://10.88.0.1/cgi-bin/login | grep -q "online"; }
+t_csrf() {
+	out=$(wget -q -S -T 10 -O /dev/null --header 'Content-Type: text/plain' \
+		--post-data 'action=restart' "$API" 2>&1)
+	echo "$out" | grep -q '403'
+}
+t_rebind() {
+	out=$(wget -q -S -T 10 -O /dev/null --header 'Host: evil.example' "$API?action=status" 2>&1)
+	echo "$out" | grep -q '403'
+}
+t_mac_is() { [ "$(mac_now)" = "$1" ]; }
+t_shape() { tc qdisc show dev "$IFB" | grep -q '20Mbit' && tc qdisc show dev wlan1 | grep -q '5Mbit'; }
+t_setting() { [ "$(cheryl get "$1")" = "$2" ]; }
+t_lan_moved() { ip -4 addr show dev br-lan | grep -q 'inet 10.177.77.1/24'; }
+t_ap_ssid() { hostapd_cli -p "$HOSTAPD_CTRL" -i wlan0 status | grep -q "^ssid\[0\]=$1\$"; }
+t_saved() { [ "$(grep -c '^network=' "$WPA_CONF")" = "$1" ]; }
+t_hostkey() { [ "$(md5sum /data/dropbear/dropbear_ed25519_host_key 2>/dev/null | cut -d' ' -f1)" = "$(cat /data/selftest-hostkey 2>/dev/null)" ]; }
+
+stage1() {
+	echo "== Stage 1: fresh image"
+	check "root filesystem is read-only" t_ro_root
+	check "/data is ext4, writable" t_data_ext4
+	check "roles: AP wlan0, uplink wlan1" t_roles
+	within 20 "AP up on 5 GHz channel 36" t_ap_5ghz
+	check "AP uses 80 MHz" t_ap_80mhz
+	check "nftables NAT loaded" t_nft
+	check "TTL fix rule loaded" t_ttl
+	check "CAKE on uplink egress" t_cake_up
+	check "CAKE on download IFB" t_cake_down
+	within 20 "status API answers" t_status
+	check "API rejects cross-site POST" t_csrf
+	check "API rejects foreign Host header" t_rebind
+
+	within 60 "phone joins AP and gets a 192.168.77.x lease" t_phone_lan 192.168.77
+	check "router lists the phone's lease" t_lease
+	check "phone resolves cheryl.lan via the router" t_phone_dns 192.168.77.1
+
+	within 30 "scan finds Lab-Hotel and Lab-Ship" t_scan
+	api_post join 'ssid=Lab-Hotel&psk=' > /dev/null
+	within 45 "uplink joins open Lab-Hotel (10.88.0.x)" t_joined 10.88.0
+	within 30 "portal detected with login URL" t_portal_url
+	check "phone is redirected to the portal page" t_phone_sees_portal
+	within 20 "phone logs in to the portal" t_phone_login
+	within 20 "router sees the internet after login" portal_is online
+	within 20 "phone reaches the internet" t_phone_online
+
+	# MAC clone: a new MAC isn't logged in, the original one still is
+	hw=$(mac_now)
+	api_post mac 'mode=custom&mac=02:11:22:33:44:55' > /dev/null
+	within 20 "uplink MAC changed to 02:11:22:33:44:55" t_mac_is 02:11:22:33:44:55
+	within 45 "uplink reconnects with the cloned MAC" t_joined 10.88.0
+	within 30 "portal asks the new MAC to log in" portal_is portal
+	api_post mac 'mode=hardware' > /dev/null
+	within 20 "uplink MAC back to hardware $hw" t_mac_is "$hw"
+	within 45 "uplink reconnects with the hardware MAC" t_joined 10.88.0
+	within 30 "hardware MAC is still logged in" portal_is online
+
+	api_post shaping 'down=20000&up=5000&fix_ttl=1' > /dev/null
+	check "CAKE limits applied (20/5 Mbit)" t_shape
+	check "shaping saved to /data" t_setting SHAPE_DOWN_KBIT 20000
+
+	# WPA2 network on the same subnet as our LAN
+	api_post join "ssid=Lab-Ship&psk=shipshape2026" > /dev/null
+	within 45 "uplink joins WPA2 Lab-Ship (192.168.77.x)" t_joined 192.168.77
+	within 20 "LAN moves to 10.177.77.1 to avoid the clash" t_lan_moved
+	within 30 "phone reconnects to the AP" sh -c "$P wpa_cli -p /run/lab/phone-wpa -i wlan3 status | grep -q wpa_state=COMPLETED"
+	cheryl-lab phone-renew
+	within 40 "phone gets a 10.177.77.x lease" t_phone_lan 10.177.77
+	within 20 "phone reaches the internet over Lab-Ship" t_phone_online
+	within 20 "router sees the internet on Lab-Ship" portal_is online
+	check "two networks saved" t_saved 2
+
+	api_post ap 'ssid=Lab+Renamed&psk=&band=5&country=CA' > /dev/null
+	within 30 "AP renamed to 'Lab Renamed'" t_ap_ssid 'Lab Renamed'
+
+	md5sum /data/dropbear/dropbear_ed25519_host_key 2>/dev/null | cut -d' ' -f1 > /data/selftest-hostkey
+	sync
+}
+
+stage2() {
+	echo "== Stage 2: after reboot"
+	check "root filesystem is read-only" t_ro_root
+	check "shaping setting kept" t_setting SHAPE_DOWN_KBIT 20000
+	check "AP name kept" t_setting AP_SSID 'Lab Renamed'
+	within 20 "AP comes back as 'Lab Renamed'" t_ap_ssid 'Lab Renamed'
+	check "two networks still saved" t_saved 2
+	within 60 "uplink rejoins Lab-Ship on its own" t_joined 192.168.77
+	within 30 "router is online" portal_is online
+	check "SSH host key kept across reboots" t_hostkey
+	echo "== Factory reset (the VM reboots)"
+}
+
+stage3() {
+	echo "== Stage 3: after factory reset"
+	check "AP name back to default" t_setting AP_SSID "Cheryl's iPhone"
+	check "no saved networks" t_saved 0
+	within 20 "AP up with the default name" t_ap_ssid "Cheryl's iPhone"
+}
+
+case "$STAGE" in
+	1) stage1 ;;
+	2) stage2 ;;
+	3) stage3 ;;
+esac
+echo "SELFTEST STAGE $STAGE RESULT pass=$PASSN fail=$FAILN"

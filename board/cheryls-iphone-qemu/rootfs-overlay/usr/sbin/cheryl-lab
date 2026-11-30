@@ -1,0 +1,131 @@
+#!/bin/sh
+# Test lab for the QEMU image, built from mac80211_hwsim virtual radios.
+#
+#   wlan0, wlan1   the router's AP and uplink (left in the main namespace)
+#   wlan2          "Lab-Hotel": open, captive portal, 10.88.0.0/24
+#   wlan4          "Lab-Ship": WPA2, no portal, 192.168.77.0/24 (the same
+#                  subnet as the router's LAN, to test automatic readdressing)
+#   wlan3          a phone that joins the router's AP
+#
+# The hotel namespace also holds the "internet": 203.0.113.10, which serves
+# Apple's captive portal check page. Every DNS name resolves to it.
+#
+#   cheryl-lab start | stop | phone-restart | phone-renew
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+LAB=/usr/share/cheryl-lab
+R=/run/lab
+H="ip netns exec hotel"
+P="ip netns exec phone"
+SHIP_PSK='shipshape2026'
+
+to_ns() { # to_ns IFACE NS
+	phy=$(basename "$(readlink "/sys/class/net/$1/phy80211")")
+	iw phy "$phy" set netns name "$2"
+}
+
+hotel_start() {
+	$H ip link set lo up
+	$H ip addr add 203.0.113.10/32 dev lo
+	$H ip link set wlan2 up
+	$H ip addr add 10.88.0.1/24 dev wlan2
+	$H ip link set wlan4 up
+	$H ip addr add 192.168.77.1/24 dev wlan4
+
+	cat > $R/hotel.conf <<-EOT
+	interface=wlan2
+	driver=nl80211
+	ssid=Lab-Hotel
+	country_code=$COUNTRY
+	hw_mode=g
+	channel=1
+	EOT
+	cat > $R/ship.conf <<-EOT
+	interface=wlan4
+	driver=nl80211
+	ssid=Lab-Ship
+	country_code=$COUNTRY
+	hw_mode=g
+	channel=11
+	wpa=2
+	wpa_key_mgmt=WPA-PSK
+	rsn_pairwise=CCMP
+	wpa_passphrase=$SHIP_PSK
+	EOT
+	$H hostapd -B -P $R/hotel-hostapd.pid $R/hotel.conf $R/ship.conf > $R/hotel-hostapd.log 2>&1
+
+	cat > $R/hotel-dnsmasq.conf <<-EOT
+	interface=wlan2
+	interface=wlan4
+	bind-interfaces
+	no-resolv
+	address=/#/203.0.113.10
+	dhcp-range=10.88.0.100,10.88.0.200,1h
+	dhcp-range=192.168.77.100,192.168.77.200,1h
+	dhcp-leasefile=$R/hotel.leases
+	pid-file=$R/hotel-dnsmasq.pid
+	EOT
+	$H dnsmasq -C $R/hotel-dnsmasq.conf
+	$H nft -f $LAB/portal.nft
+	$H httpd -p 10.88.0.1:80 -h $LAB/portal
+	$H httpd -p 192.168.77.1:80 -h $LAB/portal
+	$H httpd -p 203.0.113.10:80 -h $LAB/internet
+	setsid $H nc -ll -p 8080 -e $LAB/redirect < /dev/null > /dev/null 2>&1 &
+}
+
+phone_start() {
+	ssid_hex=$(printf '%s' "$AP_SSID" | hexdump -v -e '/1 "%02x"')
+	cat > $R/phone-wpa.conf <<-EOT
+	ctrl_interface=$R/phone-wpa
+	network={
+	    ssid=$ssid_hex
+	    psk="$AP_PSK"
+	}
+	EOT
+	$P ip link set lo up
+	$P ip link set wlan3 up
+	$P wpa_supplicant -B -i wlan3 -c $R/phone-wpa.conf -P $R/phone-wpa.pid > /dev/null
+	setsid $P udhcpc -f -i wlan3 -t 3 -T 2 -A 3 -p $R/phone-udhcpc.pid \
+		-s $LAB/phone-udhcpc -x hostname:lab-phone < /dev/null > /dev/null 2>&1 &
+}
+
+phone_stop() {
+	kill_pidfile $R/phone-udhcpc.pid
+	kill_pidfile $R/phone-wpa.pid
+	rm -f $R/phone.state
+}
+
+case "$1" in
+	start)
+		mkdir -p $R
+		modprobe mac80211_hwsim radios=5 || exit 1
+		n=0
+		while [ ! -e /sys/class/net/wlan4 ] && [ $n -lt 50 ]; do usleep 100000; n=$((n + 1)); done
+		ip netns add hotel
+		ip netns add phone
+		to_ns wlan2 hotel
+		to_ns wlan4 hotel
+		to_ns wlan3 phone
+		hotel_start
+		phone_start
+		;;
+	stop)
+		phone_stop
+		for p in $R/*.pid; do kill_pidfile "$p"; done
+		;;
+	phone-restart)
+		load_settings
+		phone_stop
+		phone_start
+		;;
+	phone-renew)
+		pid=$(cat $R/phone-udhcpc.pid 2>/dev/null)
+		[ -n "$pid" ] && kill -USR2 "$pid" && usleep 200000 && kill -USR1 "$pid"
+		;;
+	*)
+		echo "usage: $0 start|stop|phone-restart|phone-renew" >&2
+		exit 1
+		;;
+esac

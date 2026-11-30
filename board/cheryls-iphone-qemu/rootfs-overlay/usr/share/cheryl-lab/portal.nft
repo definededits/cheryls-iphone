@@ -1,0 +1,16 @@
+# Lab-Hotel captive portal: until a MAC address logs in, web requests to the
+# "internet" (203.0.113.10) are redirected to the portal and everything
+# else to it is dropped.
+table ip portal {
+	set authed {
+		type ether_addr
+	}
+	chain pre {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname "wlan2" ip daddr 203.0.113.10 tcp dport 80 ether saddr != @authed dnat to 10.88.0.1:8080
+	}
+	chain in {
+		type filter hook input priority filter; policy accept;
+		iifname "wlan2" ip daddr 203.0.113.10 ether saddr != @authed drop
+	}
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+# DHCP hook for the QEMU management link (eth0): address only, no default
+# route or DNS, so the lab "hotel" stays the router's only way out.
+case "$1" in
+	deconfig) ip addr flush dev "$interface"; ip link set "$interface" up ;;
+	bound|renew) ip addr flush dev "$interface"; ip addr add "$ip/$mask" dev "$interface" ;;
+esac
+exit 0

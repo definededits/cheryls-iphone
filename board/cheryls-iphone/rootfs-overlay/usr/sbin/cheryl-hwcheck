@@ -1,0 +1,125 @@
+#!/bin/sh
+# Hardware check for the COMFAST MT7612U adapters and the Pi itself.
+# Run on the Pi (serial console or SSH). See docs/hardware-test.md.
+#
+#   cheryl-hwcheck          one-shot report with PASS / WARN / FAIL lines
+#   cheryl-hwcheck watch    print temperature and power warnings every 5 s
+#                           (leave running during a throughput test)
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+PASSN=0
+WARNN=0
+FAILN=0
+pass() { PASSN=$((PASSN + 1)); echo "PASS  $*"; }
+warn() { WARNN=$((WARNN + 1)); echo "WARN  $*"; }
+fail() { FAILN=$((FAILN + 1)); echo "FAIL  $*"; }
+
+THROTTLED=/sys/devices/platform/soc/soc:firmware/get_throttled
+
+throttle_text() {
+	v=$(cat "$THROTTLED" 2>/dev/null) || { echo "unknown"; return; }
+	v=$((0x$v))
+	t=''
+	[ $((v & 0x1)) -ne 0 ] && t="$t under-voltage-now"
+	[ $((v & 0x2)) -ne 0 ] && t="$t freq-capped-now"
+	[ $((v & 0x4)) -ne 0 ] && t="$t throttled-now"
+	[ $((v & 0x10000)) -ne 0 ] && t="$t under-voltage-since-boot"
+	[ $((v & 0x40000)) -ne 0 ] && t="$t throttled-since-boot"
+	echo "${t:- ok}"
+}
+
+temp_c() {
+	t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null) || { echo "?"; return; }
+	echo $((t / 1000))
+}
+
+if [ "$1" = watch ]; then
+	echo "time     temp  power"
+	while :; do
+		printf '%s  %3s C %s\n' "$(date +%H:%M:%S)" "$(temp_c)" "$(throttle_text)"
+		sleep 5
+	done
+fi
+
+echo "== USB adapters"
+cdrom=0
+wifi=0
+for d in /sys/bus/usb/devices/*; do
+	[ -f "$d/idVendor" ] || continue
+	[ "$(cat "$d/idVendor")" = 0e8d ] || continue
+	prod=$(cat "$d/idProduct")
+	speed=$(cat "$d/speed" 2>/dev/null)
+	case "$prod" in
+		2870) cdrom=$((cdrom + 1)); fail "${d##*/}: 0e8d:2870 still in CD-ROM mode (usb_modeswitch did not run or failed)" ;;
+		7612) wifi=$((wifi + 1)); pass "${d##*/}: 0e8d:7612 MT7612U in Wi-Fi mode, USB ${speed} Mbit/s" ;;
+		*) warn "${d##*/}: MediaTek 0e8d:$prod (not the expected 7612)" ;;
+	esac
+	[ "$speed" = 480 ] || [ -z "$speed" ] || warn "${d##*/}: running at $speed Mbit/s, expected 480 (USB 2.0 high speed)"
+done
+[ $wifi -eq 2 ] && pass "both adapters found" || warn "found $wifi of 2 adapters in Wi-Fi mode"
+
+echo "== Driver and firmware"
+for i in $(wifi_external); do
+	drv=$(iface_driver "$i")
+	[ "$drv" = mt76x2u ] && pass "$i: driver mt76x2u" || warn "$i: driver $drv"
+done
+for f in mt7662.bin mt7662_rom_patch.bin; do
+	if [ -e "/lib/firmware/$f" ] || [ -e "/lib/firmware/mediatek/$f" ]; then
+		pass "firmware $f present"
+	else
+		fail "firmware $f missing from /lib/firmware"
+	fi
+done
+if dmesg | grep -qiE 'mt76x2u.*(firmware|rom patch).*(fail|error|timeout)'; then
+	fail "mt76x2u reported a firmware problem:"
+	dmesg | grep -iE 'mt76x2u.*(firmware|rom patch)' | tail -n 4 | sed 's/^/      /'
+elif dmesg | grep -qi 'mt76x2u'; then
+	pass "mt76x2u loaded without firmware errors"
+fi
+
+echo "== Radio capabilities"
+for i in $(wifi_external) $(wifi_onboard); do
+	info=$(phy_info "$i")
+	modes=$(echo "$info" | sed -n '/Supported interface modes/,/^[[:space:]]*[A-Z]/p')
+	echo "$modes" | grep -q '\* AP$' && pass "$i: AP mode supported" || fail "$i: no AP mode"
+	phy_has_band "$i" 2 && pass "$i: 5 GHz band" || warn "$i: no 5 GHz band"
+	echo "$info" | grep -q 'VHT Capabilities' && pass "$i: 802.11ac (VHT)" || warn "$i: no 802.11ac"
+done
+
+echo "== Router"
+[ -f "$RUN/roles" ] && . "$RUN/roles"
+echo "      roles: AP=${AP_IF:-none} uplink=${UP_IF:-none} ($UP_TYPE) lan-ports=${LAN_PORTS:-none}"
+[ -f "$RUN/ap.state" ] && . "$RUN/ap.state"
+if [ "$AP_STATE" = up ]; then
+	pass "access point up: ${AP_BAND_USED} GHz channel $AP_CH"
+	[ "$AP_BAND_USED" = 5 ] || warn "AP fell back to 2.4 GHz (check $RUN/hostapd.log)"
+else
+	fail "access point ${AP_STATE:-not started} (see $RUN/hostapd.log)"
+fi
+if [ -s "$RUN/uplink.state" ]; then
+	. "$RUN/uplink.state"
+	pass "uplink has address $UP_ADDR"
+else
+	warn "uplink has no address yet (join a network on the web page)"
+fi
+[ -f "$RUN/portal.state" ] && . "$RUN/portal.state" && echo "      internet: $STATE $PORTAL_URL"
+tc qdisc show dev "${UP_IF:-none}" 2>/dev/null | grep -q cake && pass "CAKE active on $UP_IF" || warn "CAKE not active"
+
+echo "== Pi health"
+t=$(temp_c)
+echo "      temperature: $t C"
+[ "$t" != "?" ] && [ "$t" -ge 80 ] && warn "hot: the Pi throttles at 80-85 C"
+p=$(throttle_text)
+case "$p" in
+	*under-voltage*) fail "power:$p (use a 5 V / 3 A supply and a short, thick cable)" ;;
+	*throttled*|*capped*) warn "power/thermal:$p" ;;
+	unknown) ;;
+	*) pass "power ok, no throttling since boot" ;;
+esac
+echo "      boot: router up after $(sed -n 's/^BOOT_READY=//p' "$RUN/boot.time" 2>/dev/null || echo ?) s"
+
+echo
+echo "Result: $PASSN pass, $WARNN warn, $FAILN fail"
+[ $FAILN -eq 0 ]

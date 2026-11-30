@@ -66,7 +66,7 @@ adapters and the Pi's power and temperature.
 
 | Piece | What it does |
 |---|---|
-| `S05data` | mounts the settings partition on `/data` (fsck, or reformat if broken) |
+| `S00data` | mounts the settings partition on `/data` (fsck, or reformat if broken) |
 | `S12mt7612u` | switches the adapters out of CD-ROM mode, loads `mt76x2u` |
 | `S41cheryl` | roles, LAN bridge `br-lan`, dnsmasq, nftables NAT, hostapd, wpa_supplicant, udhcpc, CAKE, portal watcher |
 | `S45cheryl-web` | BusyBox httpd serving the page and its CGI API |

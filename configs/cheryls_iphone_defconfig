@@ -14,7 +14,7 @@ BR2_DOWNLOAD_FORCE_CHECK_HASHES=y
 BR2_TARGET_GENERIC_HOSTNAME="cheryls-iphone"
 BR2_TARGET_GENERIC_ISSUE="Cheryl's iPhone"
 BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_MDEV=y
-# Read-only root; settings live on the data partition (S05data)
+# Read-only root; settings live on the data partition (S00data)
 # BR2_TARGET_GENERIC_REMOUNT_ROOTFS_RW is not set
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/rootfs-overlay"
 BR2_ROOTFS_POST_BUILD_SCRIPT="board/raspberrypi3/post-build.sh $(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/post-build.sh"

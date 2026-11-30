@@ -24,7 +24,7 @@ for fw in mt7662.bin mt7662_rom_patch.bin; do
 done
 
 # --- Read-only root filesystem ---------------------------------------------
-# Settings partition mount point (see /etc/init.d/S05data)
+# Settings partition mount point (see /etc/init.d/S00data)
 mkdir -p "$TARGET/data"
 
 # Things that want to write under / are pointed at /data or /run instead.

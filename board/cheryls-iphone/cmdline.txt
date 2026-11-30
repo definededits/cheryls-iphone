@@ -1,1 +1,1 @@
-root=/dev/mmcblk0p2 rootwait console=tty1 console=ttyAMA0,115200
+root=/dev/mmcblk0p2 rootfstype=ext4 rootwait ro console=tty1 console=ttyAMA0,115200 quiet loglevel=3 cheryl.data=/dev/mmcblk0p3 cheryl.boot=/dev/mmcblk0p1

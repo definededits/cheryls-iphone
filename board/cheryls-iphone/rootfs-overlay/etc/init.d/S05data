@@ -1,0 +1,65 @@
+#!/bin/sh
+# Mount the writable settings partition on /data.
+#
+# The root filesystem stays read-only so a pulled power plug can't corrupt
+# it. Settings live on a small ext4 partition instead. If that partition
+# is missing or won't mount even after fsck, it is reformatted (settings go
+# back to factory defaults) so the router always comes up.
+#
+# Factory reset: put a file named "cheryl-reset" on the SD card's boot
+# partition (readable from any computer), then boot.
+
+param() {
+	for a in $(cat /proc/cmdline); do
+		case "$a" in "$1"=*) echo "${a#*=}"; return ;; esac
+	done
+}
+
+DEV=$(param cheryl.data)
+DEV=${DEV:-/dev/mmcblk0p3}
+BOOT=$(param cheryl.boot)
+
+start() {
+	printf "Mounting settings partition: "
+	n=0
+	while [ ! -b "$DEV" ] && [ $n -lt 50 ]; do
+		usleep 100000
+		n=$((n + 1))
+	done
+	if [ ! -b "$DEV" ]; then
+		echo "no $DEV, settings will not be saved"
+		mount -t tmpfs -o mode=0755,size=4m tmpfs /data
+	elif mount -t ext4 -o noatime "$DEV" /data 2>/dev/null; then
+		echo "OK"
+	elif e2fsck -p "$DEV" > /dev/null 2>&1; [ $? -le 1 ] && mount -t ext4 -o noatime "$DEV" /data; then
+		echo "OK (repaired)"
+	else
+		echo "formatting $DEV"
+		mke2fs -q -t ext4 -L chdata -F "$DEV" && mount -t ext4 -o noatime "$DEV" /data ||
+			mount -t tmpfs -o mode=0755,size=4m tmpfs /data
+	fi
+
+	# Factory reset requested from the boot partition
+	if [ -n "$BOOT" ] && [ -b "$BOOT" ]; then
+		mkdir -p /run/boot
+		if mount -t vfat "$BOOT" /run/boot 2>/dev/null; then
+			if [ -e /run/boot/cheryl-reset ]; then
+				echo "Factory reset requested"
+				rm -rf /data/cheryl
+				rm -f /run/boot/cheryl-reset
+			fi
+			umount /run/boot
+		fi
+	fi
+
+	mkdir -p /data/cheryl /data/dropbear /data/ssh /data/seedrng
+	chmod 700 /data/dropbear /data/ssh /data/seedrng
+	# /etc/dropbear -> /var/run/dropbear -> /run/dropbear: keep host keys
+	ln -sfn /data/dropbear /run/dropbear
+}
+
+case "$1" in
+	start) start ;;
+	stop) sync ;;
+	*) echo "Usage: $0 {start|stop}"; exit 1 ;;
+esac

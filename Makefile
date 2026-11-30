@@ -4,11 +4,16 @@
 #   make            configure (first time) and build sdcard.img
 #   make menuconfig any Buildroot target is passed through
 #   make savedefconfig  write config changes back to configs/
+#
+#   make qemu       build the QEMU test image into output-qemu/
+#   make qemu-run   boot it (web page on http://localhost:8080)
+#   make qemu-test  boot it twice and run the on-device self-test
 
 TOP     := $(CURDIR)
 BR_DIR  := $(TOP)/buildroot
 O       ?= $(TOP)/output
-DEFCONFIG := cheryls_iphone_defconfig
+DEFCONFIG ?= cheryls_iphone_defconfig
+QEMU_O  ?= $(TOP)/output-qemu
 
 export BR2_DL_DIR ?= $(TOP)/dl
 
@@ -34,4 +39,13 @@ savedefconfig: $(O)/.config
 %: $(BR_DIR)/Makefile
 	$(BR_MAKE) $@
 
-.PHONY: all defconfig savedefconfig
+qemu:
+	$(MAKE) O=$(QEMU_O) DEFCONFIG=cheryls_iphone_qemu_defconfig all
+
+qemu-run:
+	O=$(QEMU_O) $(TOP)/scripts/qemu-run.sh
+
+qemu-test:
+	O=$(QEMU_O) $(TOP)/scripts/qemu-test.sh
+
+.PHONY: all defconfig savedefconfig qemu qemu-run qemu-test

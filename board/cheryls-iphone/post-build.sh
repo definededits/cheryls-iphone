@@ -22,3 +22,26 @@ for fw in mt7662.bin mt7662_rom_patch.bin; do
 		echo "WARNING: $fw missing from /lib/firmware; mt76x2u will not load" >&2
 	fi
 done
+
+# --- Read-only root filesystem ---------------------------------------------
+# Settings partition mount point (see /etc/init.d/S05data)
+mkdir -p "$TARGET/data"
+
+# Things that want to write under / are pointed at /data or /run instead.
+mkdir -p "$TARGET/var/lib" "$TARGET/root"
+rm -rf "$TARGET/var/lib/seedrng" "$TARGET/root/.ssh"
+ln -sfn /data/seedrng "$TARGET/var/lib/seedrng"
+ln -sfn /data/ssh "$TARGET/root/.ssh"
+
+# The router starts dnsmasq itself with a generated config (S41cheryl)
+rm -f "$TARGET/etc/init.d/S80dnsmasq"
+
+# No ifupdown DHCP on eth0: cheryl decides whether eth0 is LAN or uplink
+if [ -f "$TARGET/etc/network/interfaces" ]; then
+	printf 'auto lo\niface lo inet loopback\n' > "$TARGET/etc/network/interfaces"
+fi
+
+# Version shown on the web page
+EXT_DIR="$(dirname "$0")/../.."
+VERSION="$(git -C "$EXT_DIR" describe --always --dirty 2>/dev/null || echo unknown)"
+echo "$VERSION" > "$TARGET/etc/cheryl/version"

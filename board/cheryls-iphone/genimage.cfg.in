@@ -1,0 +1,35 @@
+# SD card layout for Cheryl's iPhone:
+#   p1 boot  (FAT, Pi firmware + kernel)
+#   p2 root  (ext4, mounted read-only)
+#   p3 data  (ext4, settings; survives updates of p1/p2)
+
+image boot.vfat {
+	vfat {
+		files = {
+#BOOT_FILES#
+		}
+	}
+
+	size = 32M
+}
+
+image sdcard.img {
+	hdimage {
+	}
+
+	partition boot {
+		partition-type = 0xC
+		bootable = "true"
+		image = "boot.vfat"
+	}
+
+	partition rootfs {
+		partition-type = 0x83
+		image = "rootfs.ext4"
+	}
+
+	partition data {
+		partition-type = 0x83
+		image = "data.ext4"
+	}
+}

@@ -1,0 +1,77 @@
+# Cheryl's iPhone in QEMU (arm "virt" machine), for testing without a Pi.
+#
+# Same CPU tuning, toolchain, kernel source, packages and root filesystem
+# overlay as configs/cheryls_iphone_defconfig. Differences: a generic ARM
+# kernel config with virtio, a test lab overlay (virtual hotel, ship and
+# phone built on mac80211_hwsim radios), and a host QEMU.
+#
+#   make qemu          build into output-qemu/
+#   make qemu-run      boot it (web page on http://localhost:8080)
+#   make qemu-test     boot it twice and run the self-test
+
+# --- Target (matches the Pi build so binaries behave the same) ---
+BR2_arm=y
+BR2_cortex_a53=y
+BR2_ARM_FPU_NEON_VFPV4=y
+BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_6=y
+BR2_TOOLCHAIN_BUILDROOT_CXX=y
+BR2_GLOBAL_PATCH_DIR="board/raspberrypi/patches"
+BR2_DOWNLOAD_FORCE_CHECK_HASHES=y
+
+# --- System ---
+BR2_TARGET_GENERIC_HOSTNAME="cheryls-iphone"
+BR2_TARGET_GENERIC_ISSUE="Cheryl's iPhone (QEMU)"
+BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_MDEV=y
+# BR2_TARGET_GENERIC_REMOUNT_ROOTFS_RW is not set
+BR2_TARGET_GENERIC_GETTY_PORT="ttyAMA0"
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/rootfs-overlay $(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone-qemu/rootfs-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/post-build.sh"
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone-qemu/post-image.sh"
+
+# --- Kernel: same Raspberry Pi kernel source, generic ARMv7 config ---
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="$(call github,raspberrypi,linux,576cc10e1ed50a9eacffc7a05c796051d7343ea4)/linux-576cc10e1ed50a9eacffc7a05c796051d7343ea4.tar.gz"
+BR2_LINUX_KERNEL_DEFCONFIG="vexpress"
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/linux.fragment $(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone-qemu/linux.fragment"
+BR2_LINUX_KERNEL_ZIMAGE=y
+BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+
+# --- Base packages ---
+BR2_PACKAGE_BUSYBOX_SHOW_OTHERS=y
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/busybox.fragment"
+BR2_PACKAGE_XZ=y
+BR2_PACKAGE_KMOD=y
+BR2_PACKAGE_KMOD_TOOLS=y
+
+# --- Wi-Fi (same as the Pi; firmware is unused here but keeps parity) ---
+BR2_PACKAGE_LINUX_FIRMWARE=y
+BR2_PACKAGE_LINUX_FIRMWARE_MEDIATEK_MT76X2E=y
+BR2_PACKAGE_USB_MODESWITCH=y
+BR2_PACKAGE_WIRELESS_REGDB=y
+BR2_PACKAGE_IW=y
+
+# --- Router stack (keep in sync with cheryls_iphone_defconfig) ---
+BR2_PACKAGE_HOSTAPD=y
+BR2_PACKAGE_HOSTAPD_ACS=y
+BR2_PACKAGE_WPA_SUPPLICANT=y
+BR2_PACKAGE_WPA_SUPPLICANT_NL80211=y
+BR2_PACKAGE_WPA_SUPPLICANT_AUTOSCAN=y
+BR2_PACKAGE_WPA_SUPPLICANT_CLI=y
+BR2_PACKAGE_WPA_SUPPLICANT_CTRL_IFACE=y
+BR2_PACKAGE_WPA_SUPPLICANT_PASSPHRASE=y
+BR2_PACKAGE_DNSMASQ=y
+BR2_PACKAGE_NFTABLES=y
+BR2_PACKAGE_IPROUTE2=y
+BR2_PACKAGE_E2FSPROGS=y
+BR2_PACKAGE_DROPBEAR=y
+BR2_PACKAGE_IPERF3=y
+
+# --- Images ---
+BR2_TARGET_ROOTFS_EXT2=y
+BR2_TARGET_ROOTFS_EXT2_4=y
+BR2_TARGET_ROOTFS_EXT2_SIZE="160M"
+# BR2_TARGET_ROOTFS_TAR is not set
+BR2_PACKAGE_HOST_GENIMAGE=y
+BR2_PACKAGE_HOST_QEMU=y
+BR2_PACKAGE_HOST_QEMU_SYSTEM_MODE=y

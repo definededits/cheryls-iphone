@@ -6,7 +6,7 @@
 # phone built on mac80211_hwsim radios), and a host QEMU.
 #
 #   make qemu          build into output-qemu/
-#   make qemu-run      boot it (web page on http://localhost:8080)
+#   make qemu-run      boot it (web page on http://localhost:8088)
 #   make qemu-test     boot it twice and run the self-test
 
 # --- Target (matches the Pi build so binaries behave the same) ---
@@ -15,7 +15,7 @@ BR2_cortex_a53=y
 BR2_ARM_FPU_NEON_VFPV4=y
 BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_6=y
 BR2_TOOLCHAIN_BUILDROOT_CXX=y
-BR2_GLOBAL_PATCH_DIR="board/raspberrypi/patches"
+BR2_GLOBAL_PATCH_DIR="board/raspberrypi/patches $(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/patches"
 BR2_DOWNLOAD_FORCE_CHECK_HASHES=y
 
 # --- System ---

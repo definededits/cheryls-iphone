@@ -75,7 +75,13 @@ if [ "$REQUEST_METHOD" != POST ]; then
 		scan)
 			wifi_uplink
 			$WPA scan > /dev/null 2>&1
-			sleep 3
+			# Results usually land in 2-4 s; wait up to 10 s for the first ones
+			n=0
+			while [ $n -lt 10 ]; do
+				sleep 1
+				n=$((n + 1))
+				[ $n -ge 3 ] && [ "$($WPA scan_results 2>/dev/null | wc -l)" -gt 1 ] && break
+			done
 			$WPA scan_results 2>/dev/null | sed 1d | sort -t "$(printf '\t')" -k3,3nr |
 				awk -F'\t' '$5 != "" && !seen[$5]++' > "$RUN/scan.txt"
 			out='{"ok":true,"networks":['

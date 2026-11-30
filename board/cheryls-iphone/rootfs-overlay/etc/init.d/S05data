@@ -54,8 +54,6 @@ start() {
 
 	mkdir -p /data/cheryl /data/dropbear /data/ssh /data/seedrng
 	chmod 700 /data/dropbear /data/ssh /data/seedrng
-	# /etc/dropbear -> /var/run/dropbear -> /run/dropbear: keep host keys
-	ln -sfn /data/dropbear /run/dropbear
 }
 
 case "$1" in

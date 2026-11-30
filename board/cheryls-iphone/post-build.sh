@@ -32,6 +32,10 @@ mkdir -p "$TARGET/var/lib" "$TARGET/root"
 rm -rf "$TARGET/var/lib/seedrng" "$TARGET/root/.ssh"
 ln -sfn /data/seedrng "$TARGET/var/lib/seedrng"
 ln -sfn /data/ssh "$TARGET/root/.ssh"
+# SSH host keys survive reboots (Buildroot points this at /var/run)
+if [ -L "$TARGET/etc/dropbear" ]; then
+	ln -sfn /data/dropbear "$TARGET/etc/dropbear"
+fi
 
 # The router starts dnsmasq itself with a generated config (S41cheryl)
 rm -f "$TARGET/etc/init.d/S80dnsmasq"

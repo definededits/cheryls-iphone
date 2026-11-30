@@ -1,0 +1,23 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] httpd: serve index.html for directory URLs when CGI is enabled
+
+BusyBox 1.37 truncates the ".../index.html" it appends to a directory URL
+whenever BASIC_AUTH or CGI is enabled, but only restores it when
+BASIC_AUTH is enabled. With CGI on and BASIC_AUTH off, "GET /" tries to
+open the directory itself and returns 404. Restore under the same
+condition as the truncation.
+
+Upstream: not yet reported
+Signed-off-by: Claude <noreply@anthropic.com>
+---
+--- a/networking/httpd.c
++++ b/networking/httpd.c
+@@ -2616,7 +2616,7 @@
+ 	/* !CGI: it can be only GET or HEAD */
+ #endif
+ 
+-#if ENABLE_FEATURE_HTTPD_BASIC_AUTH
++#if ENABLE_FEATURE_HTTPD_BASIC_AUTH || ENABLE_FEATURE_HTTPD_CGI
+ 	/* Restore truncated .../index.html */
+ 	if (urlp[-1] == '/')
+ 		urlp[0] = index_page[0];

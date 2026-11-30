@@ -70,6 +70,7 @@ t_nft() { nft list table inet cheryl | grep -q masquerade; }
 t_ttl() { nft list table inet cheryl | grep -q 'ip ttl set 64'; }
 t_cake_up() { tc qdisc show dev wlan1 | grep -q 'cake'; }
 t_cake_down() { tc qdisc show dev "$IFB" | grep -q 'cake'; }
+t_index() { wget -q -T 10 -O - http://127.0.0.1/ | grep -q "<title>Cheryl's iPhone</title>"; }
 t_status() { api_get status | grep -q '"hostname":"cheryls-iphone"'; }
 t_phone_lan() { case "$(phone_ip)" in "$1".*) true ;; *) false ;; esac; }
 t_lease() { grep -q lab-phone "$RUN/dnsmasq.leases"; }
@@ -109,6 +110,7 @@ stage1() {
 	check "CAKE on uplink egress" t_cake_up
 	check "CAKE on download IFB" t_cake_down
 	within 20 "status API answers" t_status
+	check "web page served at /" t_index
 	check "API rejects cross-site POST" t_csrf
 	check "API rejects foreign Host header" t_rebind
 
@@ -153,6 +155,10 @@ stage1() {
 
 	api_post ap 'ssid=Lab+Renamed&psk=&band=5&country=CA' > /dev/null
 	within 30 "AP renamed to 'Lab Renamed'" t_ap_ssid 'Lab Renamed'
+
+	echo "INFO: router ready $(sed -n 's/^BOOT_READY=//p' "$RUN/boot.time") s after kernel start (emulated CPU, slower than a Pi)"
+	if cheryl-hwcheck > /run/lab/hwcheck.txt 2>&1; then pass "cheryl-hwcheck reports no failures"; else fail "cheryl-hwcheck"; fi
+	sed 's/^/INFO: hwcheck: /' /run/lab/hwcheck.txt
 
 	md5sum /data/dropbear/dropbear_ed25519_host_key 2>/dev/null | cut -d' ' -f1 > /data/selftest-hostkey
 	sync

@@ -85,7 +85,7 @@ it. Settings and saved networks live on a small ext4 partition (`p3`,
 ```sh
 make qemu        # build the QEMU image into output-qemu/
 make qemu-test   # boot it three times and run the self-test
-make qemu-run    # boot it; web page on http://localhost:8080
+make qemu-run    # boot it; web page on http://localhost:8088
 ```
 
 The QEMU image uses the same packages and overlay as the Pi, plus a lab

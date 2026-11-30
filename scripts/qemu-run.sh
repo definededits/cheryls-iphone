@@ -1,7 +1,7 @@
 #!/bin/sh
 # Boot the QEMU test image. Console on this terminal (Ctrl-A X to quit).
 #
-#   Web page  http://localhost:8080
+#   Web page  http://localhost:8088
 #   SSH       ssh -p 2222 root@localhost  (after adding a key to
 #             /data/ssh/authorized_keys from the console)
 #
@@ -18,7 +18,7 @@ QEMU=$O/host/bin/qemu-system-arm
 
 DISK=${DISK:-$IMG/disk-run.img}
 [ -f "$DISK" ] || cp "$IMG/disk.img" "$DISK"
-WEB_PORT=${WEB_PORT:-8080}
+WEB_PORT=${WEB_PORT:-8088}
 SSH_PORT=${SSH_PORT:-2222}
 
 exec "$QEMU" -M virt -cpu max -smp 2 -m 512 -nographic \

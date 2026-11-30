@@ -6,7 +6,7 @@
 #   make savedefconfig  write config changes back to configs/
 #
 #   make qemu       build the QEMU test image into output-qemu/
-#   make qemu-run   boot it (web page on http://localhost:8080)
+#   make qemu-run   boot it (web page on http://localhost:8088)
 #   make qemu-test  boot it twice and run the on-device self-test
 
 TOP     := $(CURDIR)

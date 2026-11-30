@@ -284,8 +284,9 @@ $('reset').onclick = async () => {
   toast('Resetting. Reconnect to "Cheryl\'s iPhone" in a minute.');
 };
 
-refresh(); loadSaved();
-setInterval(refresh, 5000);
+// Poll every 5 s, but never start a new request before the last one ends
+(async function poll() { await refresh(); setTimeout(poll, 5000); })();
+loadSaved();
 </script>
 </body>
 </html>

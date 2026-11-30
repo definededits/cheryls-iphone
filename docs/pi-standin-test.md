@@ -58,4 +58,4 @@ router and can open http://cheryl.lan to pick a network. Undo with
 `make qemu-test` on brian-server runs the same checks (and more) against
 virtual radios, including a fake hotel with a captive portal and a WPA2
 "ship" network. `make qemu-run` boots it interactively; the web page is on
-http://localhost:8080 on the server.
+http://localhost:8088 on the server.

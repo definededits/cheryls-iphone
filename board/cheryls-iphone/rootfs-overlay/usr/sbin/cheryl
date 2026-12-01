@@ -20,10 +20,19 @@ load_settings
 # ---------------------------------------------------------------------------
 
 wait_for_adapters() {
-	[ -n "$AP_IFACE" ] && [ -n "$UPLINK_IFACE" ] && return 0
+	# Both roles pinned to interface names: nothing to wait for
+	case "$AP_IFACE$UPLINK_IFACE" in
+		*usb*|*builtin*) ;;
+		*) [ -n "$AP_IFACE" ] && [ -n "$UPLINK_IFACE" ] && return 0 ;;
+	esac
+	want=$EXPECTED_ADAPTERS
 	n=0
 	while [ "$n" -lt "$ADAPTER_WAIT" ]; do
-		[ "$(wifi_external | wc -l)" -ge "$EXPECTED_ADAPTERS" ] && return 0
+		[ "$(wifi_external | wc -l)" -ge "$want" ] && return 0
+		# Roles named by kind: one USB adapter plus the built-in radio is enough
+		case "$AP_IFACE$UPLINK_IFACE" in
+			*usb*) [ "$(wifi_external | wc -l)" -ge 1 ] && [ -n "$(wifi_onboard)" ] && return 0 ;;
+		esac
 		sleep 1
 		n=$((n + 1))
 	done
@@ -36,6 +45,23 @@ do_roles() {
 	up_type=wifi
 	ext=$(wifi_external)
 	onb=$(wifi_onboard)
+
+	# AP_IFACE / UPLINK_IFACE may name an interface, or a kind of radio:
+	# "builtin" (the Pi's own Wi-Fi) or "usb" (first USB adapter), which
+	# stays right even if the wlanN numbering changes between boots
+	pick() { # pick KIND EXCLUDE
+		case "$1" in
+			builtin) list=$onb ;;
+			usb) list=$ext ;;
+			*) echo "$1"; return ;;
+		esac
+		for i in $list; do
+			[ "$i" = "$2" ] && continue
+			echo "$i"
+			return
+		done
+	}
+	AP_IFACE=$(pick "$AP_IFACE" '')
 
 	if [ "$AP_IFACE" = none ]; then
 		ap=''
@@ -50,6 +76,7 @@ do_roles() {
 	# else the built-in Wi-Fi, else Ethernet anyway
 	eth_link=0
 	[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] && [ "$MGMT_IFACE" != eth0 ] && eth_link=1
+	UPLINK_IFACE=$(pick "$UPLINK_IFACE" "$ap")
 	if [ -n "$UPLINK_IFACE" ]; then
 		iface_exists "$UPLINK_IFACE" && up=$UPLINK_IFACE
 	else

@@ -41,6 +41,9 @@ case "$1" in
 			/usr/sbin/cheryl lan-readdress
 		fi
 		/usr/sbin/cheryl portal kick
+		# The Pi has no clock battery: set the time once the uplink works
+		# (fails quietly behind a portal; tried again on every renew)
+		setsid ntpd -n -q -p pool.ntp.org < /dev/null > /dev/null 2>&1 &
 		;;
 esac
 exit 0

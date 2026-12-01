@@ -42,7 +42,10 @@ ROOTFS=$IMG/rootfs.ext4
 [ -d "$IMG/ota-boot" ] || { echo "$IMG has no ota-boot/: build with BR2_PACKAGE_CHERYL_OTA=y" >&2; exit 1; }
 
 SSH_OPTS=${OTA_SSH_OPTS:--o StrictHostKeyChecking=accept-new}
-pi() { ssh -p "$PORT" $SSH_OPTS -o ConnectTimeout=10 "root@$HOST" "$@"; }
+# Keepalives: the router reboots mid-session, and without them ssh would
+# wait forever on the dead connection
+pi() { ssh -p "$PORT" $SSH_OPTS -o ConnectTimeout=10 -o ServerAliveInterval=5 \
+	-o ServerAliveCountMax=3 "root@$HOST" "$@"; }
 
 VERSION="$(git -C "$TOP" describe --always --dirty 2>/dev/null || echo unknown)-$(date +%Y%m%d%H%M)"
 SIZE=$(stat -L -c %s "$ROOTFS")

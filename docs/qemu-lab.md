@@ -40,6 +40,8 @@ ssh -L 8088:localhost:8088 brian@brian-server
 ```
 
 Then browse to **http://localhost:8088**. (SSH is forwarded too, on 2222.)
+Sign in as `admin` with the password from `board/cheryls-iphone/local.conf`,
+or `cheryl-admin` if you haven't made one.
 
 In the emulator the page answers in about 3 seconds per refresh, and slower
 while a build is using every core. A real Pi is much faster.
@@ -53,7 +55,8 @@ while a build is using every core. A real Pi is much faster.
 | On the console: `cheryl-lab logout` | The hotel forgets the login; **Check internet** shows the portal again |
 | **Uplink MAC address**, type `02:11:22:33:44:55`, **Apply** | The uplink reconnects with a MAC the hotel hasn't seen: Login needed again. Set it back to the adapter's address and you're online without signing in |
 | Join **Lab-Ship**, password `shipshape2026` | Lab-Ship uses the router's own LAN subnet, so the LAN moves to 10.177.77.1 by itself |
-| **Fair sharing**: 20000 / 5000, **Save** | On the console, `tc qdisc show dev ifb4up` shows CAKE at 20 Mbit |
+| **Fair sharing**: Fixed, 20000 / 5000, **Save** | On the console, `tc qdisc show dev ifb4up` shows CAKE at 20 Mbit |
+| **Fair sharing**: Automatic, join Lab-Ship, then on the console `cheryl-lab speed 3000` and `ip netns exec phone iperf3 -c 203.0.113.10 -R -t 30` | "Limit now" settles near 3 Mbit/s; `cheryl-lab speed 0` and it climbs back |
 | **This router's Wi-Fi**: rename it | The AP restarts with the new name |
 | **Factory reset** | Reboots with defaults (QEMU exits instead of rebooting if you used `make qemu-test`) |
 

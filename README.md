@@ -46,8 +46,11 @@ git. Set `BR2_DL_DIR` to share a download cache between trees.
 
 ## Using it
 
-Join **Cheryl's iPhone** (password `cheryl-travel-2026`, change it on the
-page) and open http://cheryl.lan. From there you can:
+Join **Cheryl's iPhone** and open http://cruise-wifi.com (or
+http://cheryl.lan). Each device signs in once (user `admin`). Default
+passwords are `cheryl-travel-2026` (Wi-Fi) and `cheryl-admin` (page); put
+your own in `board/cheryls-iphone/local.conf` (see `local.conf.example`,
+ignored by git) so they never land in this public repo. From the page you can:
 
 - pick the hotel or ship network (open or WPA2, hidden too)
 - see whether there's a captive portal, and open its login page. Log in
@@ -55,7 +58,9 @@ page) and open http://cheryl.lan. From there you can:
   it gets online
 - set the uplink MAC address (keep a portal login across reboots, or copy a
   device that's already logged in)
-- set fair-sharing speeds for CAKE, and see connected devices
+- set fair sharing: fixed speeds, or Automatic, which follows the hotel or
+  ship link by watching latency (`cheryl-autorate`)
+- see connected devices, change the admin password
 - rename the router's Wi-Fi, reboot, factory reset
 
 On the console, `cheryl` does the same things (`cheryl status`,

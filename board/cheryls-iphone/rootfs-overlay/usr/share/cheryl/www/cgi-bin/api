@@ -1,9 +1,13 @@
 #!/bin/sh
 # JSON API for the settings page. Runs under BusyBox httpd as root.
 #
+#   POST action=login (user, pass) | logout
 #   GET  ?action=status | scan | networks
 #   POST action=join | forget | portal-check | ap | shaping | mac |
-#        restart | reboot | factory-reset
+#        admin-password | restart | reboot | factory-reset
+#
+# Everything but login needs the session cookie a login sets. It lasts a
+# year, so each device logs in once.
 #
 # POSTs must use Content-Type application/x-cheryl (a type browsers won't
 # send cross-site without a CORS preflight we never allow), so a web page
@@ -18,12 +22,17 @@ reply() { # reply STATUS JSON
 }
 
 ok() { reply '200 OK' "{\"ok\":true${1:+,$1}}"; }
+COOKIE_HDR=''
+reply_cookie() { # reply_cookie STATUS JSON (with Set-Cookie)
+	printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n%s\r\n\r\n%s\n' "$1" "$COOKIE_HDR" "$2"
+	exit 0
+}
 fail() { reply "${2:-400 Bad Request}" "{\"ok\":false,\"error\":$(json_str "$1")}"; }
 
 # Reject DNS-rebinding requests: Host must be the router itself.
 host=${HTTP_HOST%:*}
 case "$host" in
-	"$LAN_IP"|"$LAN_ADDR"|"$LAN_ALT_ADDR"|cheryl.lan|router.lan|localhost|127.0.0.1|10.0.2.15|'') ;;
+	"$LAN_IP"|"$LAN_ADDR"|"$LAN_ALT_ADDR"|cruise-wifi.com|www.cruise-wifi.com|cheryl.lan|router.lan|localhost|127.0.0.1|10.0.2.15|'') ;;
 	*) [ -e "$RUN/debug" ] || fail "unexpected host" '403 Forbidden' ;;
 esac
 
@@ -66,6 +75,45 @@ wifi_uplink() {
 }
 
 action=$(param action)
+
+# --- Login ---------------------------------------------------------------
+session_token() {
+	printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed -n 's/^ *cw_session=\([0-9a-f]\{32\}\) *$/\1/p' | head -n 1
+}
+
+logged_in() {
+	t=$(session_token)
+	[ -n "$t" ] && [ -f "$SESSIONS" ] && grep -q "^$t " "$SESSIONS"
+}
+
+if [ "$action" = login ]; then
+	[ "$REQUEST_METHOD" = POST ] || fail "use POST" '405 Method Not Allowed'
+	user=$(param user)
+	pass=$(param pass)
+	if [ "$user" != "$ADMIN_USER" ] || [ "$(pass_hash "$pass")" != "$ADMIN_PASS_SHA" ]; then
+		sleep 2   # slow down guessing
+		log "web: failed admin login from $REMOTE_ADDR"
+		fail "wrong user name or password" '401 Unauthorized'
+	fi
+	tok=$(hexdump -n 16 -v -e '/1 "%02x"' /dev/urandom)
+	mkdir -p "$CONF_DIR"
+	{ [ -f "$SESSIONS" ] && tail -n 49 "$SESSIONS"; echo "$tok $(date +%s) $REMOTE_ADDR"; } > "$SESSIONS.tmp"
+	chmod 600 "$SESSIONS.tmp"
+	mv -f "$SESSIONS.tmp" "$SESSIONS"
+	sync
+	log "web: admin login from $REMOTE_ADDR"
+	COOKIE_HDR="Set-Cookie: cw_session=$tok; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict"
+	reply_cookie '200 OK' '{"ok":true}'
+fi
+
+logged_in || reply '401 Unauthorized' '{"ok":false,"error":"login required","login":true}'
+
+if [ "$action" = logout ]; then
+	t=$(session_token)
+	grep -v "^$t " "$SESSIONS" > "$SESSIONS.tmp"; mv -f "$SESSIONS.tmp" "$SESSIONS"
+	COOKIE_HDR="Set-Cookie: cw_session=; Max-Age=0; Path=/"
+	reply_cookie '200 OK' '{"ok":true}'
+fi
 
 if [ "$REQUEST_METHOD" != POST ]; then
 	case "$action" in
@@ -186,17 +234,45 @@ case "$action" in
 		ok
 		;;
 	shaping)
-		down=$(param down)
-		up=$(param up)
+		mode=$(param mode)
 		ttl=$(param fix_ttl)
-		is_uint "$down" && is_uint "$up" || fail "speeds must be whole numbers in kbit/s"
+		case "$mode" in fixed|auto|'') ;; *) fail "mode must be fixed or auto" ;; esac
 		case "$ttl" in 0|1) ;; *) fail "fix_ttl must be 0 or 1" ;; esac
-		setting_set SHAPE_DOWN_KBIT "$down"
-		setting_set SHAPE_UP_KBIT "$up"
+		if [ "$mode" = auto ]; then
+			for k in min_down max_down min_up max_up; do
+				eval "v_$k=\$(param $k)"
+				eval "is_uint \"\$v_$k\"" || fail "speeds must be whole numbers in kbit/s"
+			done
+			[ "$v_min_down" -ge 100 ] && [ "$v_min_up" -ge 100 ] || fail "minimums must be at least 100 kbit/s"
+			[ "$v_max_down" -gt "$v_min_down" ] && [ "$v_max_up" -gt "$v_min_up" ] ||
+				fail "each maximum must be above its minimum"
+			setting_set SHAPE_MODE auto
+			setting_set AUTO_MIN_DOWN_KBIT "$v_min_down"
+			setting_set AUTO_MAX_DOWN_KBIT "$v_max_down"
+			setting_set AUTO_MIN_UP_KBIT "$v_min_up"
+			setting_set AUTO_MAX_UP_KBIT "$v_max_up"
+		else
+			down=$(param down)
+			up=$(param up)
+			is_uint "$down" && is_uint "$up" || fail "speeds must be whole numbers in kbit/s"
+			setting_set SHAPE_MODE fixed
+			setting_set SHAPE_DOWN_KBIT "$down"
+			setting_set SHAPE_UP_KBIT "$up"
+		fi
 		setting_set FIX_TTL "$ttl"
-		FIX_TTL=$ttl SHAPE_DOWN_KBIT=$down SHAPE_UP_KBIT=$up
 		/usr/sbin/cheryl shape
 		/usr/sbin/cheryl firewall
+		ok
+		;;
+	admin-password)
+		new=$(param new)
+		[ ${#new} -ge 8 ] && [ ${#new} -le 64 ] && is_text "$new" || fail "password must be 8 to 64 characters"
+		setting_set ADMIN_PASS_SHA "$(pass_hash "$new")"
+		# Sign out every other device
+		t=$(session_token)
+		grep "^$t " "$SESSIONS" > "$SESSIONS.tmp"; mv -f "$SESSIONS.tmp" "$SESSIONS"
+		sync
+		log "web: admin password changed"
 		ok
 		;;
 	mac)

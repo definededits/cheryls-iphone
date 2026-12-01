@@ -7,6 +7,10 @@ SETTINGS=$CONF_DIR/settings.conf
 WPA_CONF=$CONF_DIR/wpa_supplicant.conf
 DEFAULTS=/etc/cheryl/defaults.conf
 PLATFORM=/etc/cheryl/platform.conf
+# Your own defaults (passwords), built in from board/cheryls-iphone/local.conf,
+# which is not in git
+LOCAL=/etc/cheryl/local.conf
+SESSIONS=$CONF_DIR/sessions
 RUN=/run/cheryl
 WPA_CTRL=/run/wpa_supplicant
 HOSTAPD_CTRL=/run/hostapd
@@ -32,6 +36,7 @@ die() {
 load_settings() {
 	. "$DEFAULTS"
 	[ -f "$PLATFORM" ] && . "$PLATFORM"
+	[ -f "$LOCAL" ] && . "$LOCAL"
 	[ -f "$SETTINGS" ] && . "$SETTINGS"
 	[ -f "$RUN/roles" ] && . "$RUN/roles"
 	[ -f "$RUN/lan" ] && . "$RUN/lan"
@@ -67,6 +72,11 @@ setting_unset() {
 	sync
 	mv -f "$tmp" "$SETTINGS"
 	sync
+}
+
+# Admin password hash, as stored in ADMIN_PASS_SHA
+pass_hash() {
+	printf 'cruise-wifi:%s' "$1" | sha256sum | cut -d' ' -f1
 }
 
 # --- JSON output ---------------------------------------------------------

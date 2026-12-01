@@ -50,6 +50,22 @@ if [ -f "$TARGET/etc/network/interfaces" ]; then
 	printf 'auto lo\niface lo inet loopback\n' > "$TARGET/etc/network/interfaces"
 fi
 
+# Admin password: the repo default, then your own from local.conf (not in
+# git). Only hashes go into the image.
+hash_pw() { printf 'cruise-wifi:%s' "$1" | sha256sum | cut -d' ' -f1; }
+sed -i "s/@DEFAULT_ADMIN_SHA@/$(hash_pw cheryl-admin)/" "$TARGET/etc/cheryl/defaults.conf"
+LOCAL_CONF="$(dirname "$0")/local.conf"
+rm -f "$TARGET/etc/cheryl/local.conf"
+if [ -f "$LOCAL_CONF" ]; then
+	{
+		echo "# Built in from board/cheryls-iphone/local.conf"
+		grep -v '^ADMIN_PASSWORD=' "$LOCAL_CONF"
+		pw=$(sh -c '. "$1"; printf %s "${ADMIN_PASSWORD:-}"' sh "$LOCAL_CONF")
+		[ -n "$pw" ] && echo "ADMIN_PASS_SHA='$(hash_pw "$pw")'"
+	} > "$TARGET/etc/cheryl/local.conf"
+	chmod 600 "$TARGET/etc/cheryl/local.conf"
+fi
+
 # Version shown on the web page
 EXT_DIR="$(dirname "$0")/../.."
 VERSION="$(git -C "$EXT_DIR" describe --always --dirty 2>/dev/null || echo unknown)"

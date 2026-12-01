@@ -11,6 +11,8 @@
 # Apple's captive portal check page. Every DNS name resolves to it.
 #
 #   cheryl-lab start | stop | phone-restart | phone-renew
+#   cheryl-lab speed KBIT  limit Lab-Ship to KBIT kbit/s with a deep queue,
+#                        like a busy ship link (0 = no limit)
 #   cheryl-lab login     sign in to the Lab-Hotel portal as the phone would
 #   cheryl-lab logout    forget every signed-in MAC (portal comes back)
 
@@ -31,6 +33,7 @@ to_ns() { # to_ns IFACE NS
 hotel_start() {
 	$H ip link set lo up
 	$H ip addr add 203.0.113.10/32 dev lo
+	$H ip addr add 203.0.113.11/32 dev lo
 	$H ip link set wlan2 up
 	$H ip addr add 10.88.0.1/24 dev wlan2
 	$H ip link set wlan4 up
@@ -75,6 +78,8 @@ hotel_start() {
 	$H httpd -p 192.168.77.1:80 -h $LAB/portal
 	$H httpd -p 203.0.113.10:80 -h $LAB/internet
 	setsid $H nc -ll -p 8080 -e $LAB/redirect < /dev/null > /dev/null 2>&1 &
+	# Download source for fair-sharing tests (phone runs iperf3 -R)
+	$H iperf3 -s -D -B 203.0.113.10 > /dev/null 2>&1
 }
 
 phone_start() {
@@ -132,12 +137,21 @@ case "$1" in
 		$P wget -q -T 10 -O - http://10.88.0.1/cgi-bin/login | sed -n 's:.*<h1>\(.*\)</h1>.*:\1:p'
 		cheryl portal kick
 		;;
+	speed)
+		$H tc qdisc del dev wlan4 root 2>/dev/null
+		if [ "${2:-0}" -gt 0 ]; then
+			$H tc qdisc add dev wlan4 root tbf rate "${2}kbit" burst 16kb latency 500ms
+			echo "Lab-Ship limited to $2 kbit/s"
+		else
+			echo "Lab-Ship unlimited"
+		fi
+		;;
 	logout)
 		$H nft flush set ip portal authed && echo "Lab-Hotel forgot every MAC"
 		cheryl portal kick
 		;;
 	*)
-		echo "usage: $0 start|stop|phone-restart|phone-renew|login|logout" >&2
+		echo "usage: $0 start|stop|phone-restart|phone-renew|speed|login|logout" >&2
 		exit 1
 		;;
 esac

@@ -54,6 +54,17 @@ input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px sol
 <main>
 <h1>Cheryl's iPhone</h1>
 
+<section id="login" style="display:none">
+  <h2>Sign in</h2>
+  <p class="hint" style="margin-top:0">This device stays signed in for a year.</p>
+  <form id="loginform">
+    <label for="l-user">User name</label><input id="l-user" autocomplete="username" autocapitalize="none" value="admin">
+    <label for="l-pass">Password</label><input id="l-pass" type="password" autocomplete="current-password">
+    <div class="actions"><button type="submit">Sign in</button></div>
+  </form>
+</section>
+
+<div id="app">
 <div id="banner" class="banner unknown">Checking…</div>
 
 <section>
@@ -100,10 +111,26 @@ input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px sol
 
 <section>
   <h2>Fair sharing</h2>
-  <p class="hint" style="margin-top:0">Run a speed test on one device, then enter a little less than the result
-    so every device gets a fair share. 0 means no limit.</p>
-  <label for="down">Download (kbit/s)</label><input id="down" inputmode="numeric">
-  <label for="up">Upload (kbit/s)</label><input id="up" inputmode="numeric">
+  <label for="smode">Speed limit</label>
+  <select id="smode">
+    <option value="auto">Automatic (follows the hotel or ship speed)</option>
+    <option value="fixed">Fixed</option>
+  </select>
+  <div id="s-fixed">
+    <p class="hint">Run a speed test on one device, then enter a little less than the result
+      so every device gets a fair share. 0 means no limit.</p>
+    <label for="down">Download (kbit/s)</label><input id="down" inputmode="numeric">
+    <label for="up">Upload (kbit/s)</label><input id="up" inputmode="numeric">
+  </div>
+  <div id="s-auto">
+    <p class="hint">The router watches latency and keeps the limit just under what the link can carry,
+      within these bounds. Set the maximums a little above the best speed you expect.</p>
+    <div id="autonow"></div>
+    <label for="maxd">Download max (kbit/s)</label><input id="maxd" inputmode="numeric">
+    <label for="mind">Download min (kbit/s)</label><input id="mind" inputmode="numeric">
+    <label for="maxu">Upload max (kbit/s)</label><input id="maxu" inputmode="numeric">
+    <label for="minu">Upload min (kbit/s)</label><input id="minu" inputmode="numeric">
+  </div>
   <label for="ttl">Hide device sharing (TTL fix)</label>
   <select id="ttl"><option value="1">On</option><option value="0">Off</option></select>
   <div class="actions"><button id="shapesave">Save</button></div>
@@ -121,6 +148,13 @@ input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px sol
 </section>
 
 <section>
+  <h2>Admin password</h2>
+  <label for="newpw">New password (8 or more characters)</label><input id="newpw" type="password" autocomplete="new-password">
+  <p class="hint">Other signed-in devices will have to sign in again.</p>
+  <div class="actions"><button id="pwsave">Change password</button><button class="secondary" id="logout">Sign out</button></div>
+</section>
+
+<section>
   <h2>System</h2>
   <div id="system"></div>
   <div class="actions">
@@ -129,6 +163,7 @@ input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px sol
     <button class="danger" id="reset">Factory reset</button>
   </div>
 </section>
+</div>
 </main>
 <div id="toast"></div>
 
@@ -142,8 +177,14 @@ function toast(msg) {
   clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = 'none', 4000);
 }
 
+function needLogin() {
+  $('app').style.display = 'none'; $('login').style.display = 'block';
+  throw new Error('login required');
+}
+
 async function get(action) {
   const r = await fetch('/cgi-bin/api?action=' + action, {cache: 'no-store'});
+  if (r.status === 401) needLogin();
   return r.json();
 }
 
@@ -151,6 +192,7 @@ async function post(action, fields = {}) {
   const body = new URLSearchParams({action, ...fields}).toString();
   const r = await fetch('/cgi-bin/api', {method: 'POST', headers: {'Content-Type': 'application/x-cheryl'}, body});
   const j = await r.json().catch(() => ({ok: false, error: 'bad reply'}));
+  if (r.status === 401 && j.login) needLogin();
   if (!j.ok) throw new Error(j.error || 'failed');
   return j;
 }
@@ -189,9 +231,19 @@ function render(s) {
   if (!$('ap-ssid').matches(':focus') && !$('ap-ssid').dataset.touched) {
     $('ap-ssid').value = a.ssid; $('ap-band').value = a.band === '2.4' ? '2.4' : '5'; $('ap-country').value = a.country;
   }
+  const sh = s.shaping;
   if (!$('down').dataset.touched) {
-    $('down').value = s.shaping.down_kbit; $('up').value = s.shaping.up_kbit; $('ttl').value = s.shaping.fix_ttl;
+    $('down').value = sh.down_kbit; $('up').value = sh.up_kbit; $('ttl').value = sh.fix_ttl;
+    $('smode').value = sh.mode === 'auto' ? 'auto' : 'fixed';
+    $('maxd').value = sh.auto_max_down; $('mind').value = sh.auto_min_down;
+    $('maxu').value = sh.auto_max_up; $('minu').value = sh.auto_min_up;
+    showMode();
   }
+  const mb = (k) => k ? (Number(k) / 1000).toFixed(1) + ' Mbit/s' : '';
+  $('autonow').innerHTML = sh.mode === 'auto' && sh.auto_down ?
+    row('Limit now', mb(sh.auto_down) + ' down, ' + mb(sh.auto_up) + ' up') +
+    row('Latency', (Number(sh.auto_rtt) >= 0 ? sh.auto_rtt + ' ms, normal ' + sh.auto_base + ' ms' : 'no replies yet') +
+      (sh.auto_method && sh.auto_method !== 'icmp' ? ' (via ' + sh.auto_method + ')' : '')) : '';
   const up = Math.floor(Number(s.uptime) / 60);
   $('system').innerHTML = row('Router Wi-Fi', (a.state === 'up' ? a.band + ' GHz, channel ' + a.channel : a.state)) +
     row('Router address', s.lan.ip) + row('Up for', up < 60 ? up + ' min' : Math.floor(up / 60) + ' h ' + (up % 60) + ' min') +
@@ -259,10 +311,18 @@ $('macsave').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
-['down', 'up', 'ttl'].forEach(id => $(id).oninput = () => $('down').dataset.touched = 1);
+function showMode() {
+  const auto = $('smode').value === 'auto';
+  $('s-auto').style.display = auto ? 'block' : 'none'; $('s-fixed').style.display = auto ? 'none' : 'block';
+}
+['down', 'up', 'ttl', 'smode', 'maxd', 'mind', 'maxu', 'minu'].forEach(id => $(id).oninput = () => {
+  $('down').dataset.touched = 1; showMode();
+});
 $('shapesave').onclick = async () => {
   try {
-    await post('shaping', {down: $('down').value || '0', up: $('up').value || '0', fix_ttl: $('ttl').value});
+    await post('shaping', {mode: $('smode').value, down: $('down').value || '0', up: $('up').value || '0',
+      max_down: $('maxd').value, min_down: $('mind').value, max_up: $('maxu').value, min_up: $('minu').value,
+      fix_ttl: $('ttl').value});
     delete $('down').dataset.touched; toast('Saved'); refresh();
   } catch (e) { toast(e.message); }
 };
@@ -283,6 +343,20 @@ $('reset').onclick = async () => {
   await post('factory-reset', {confirm: 'yes'}).catch(e => toast(e.message));
   toast('Resetting. Reconnect to "Cheryl\'s iPhone" in a minute.');
 };
+
+$('loginform').onsubmit = async (ev) => {
+  ev.preventDefault();
+  try {
+    await post('login', {user: $('l-user').value, pass: $('l-pass').value});
+    $('l-pass').value = ''; $('login').style.display = 'none'; $('app').style.display = 'block';
+    refresh(); loadSaved();
+  } catch (e) { toast(e.message); }
+};
+$('pwsave').onclick = async () => {
+  try { await post('admin-password', {new: $('newpw').value}); $('newpw').value = ''; toast('Password changed'); }
+  catch (e) { toast(e.message); }
+};
+$('logout').onclick = async () => { await post('logout').catch(() => {}); location.reload(); };
 
 // Poll every 5 s, but never start a new request before the last one ends
 (async function poll() { await refresh(); setTimeout(poll, 5000); })();

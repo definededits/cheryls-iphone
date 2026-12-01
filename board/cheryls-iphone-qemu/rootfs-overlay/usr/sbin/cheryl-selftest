@@ -47,11 +47,28 @@ within() {
 	return 1
 }
 
-api_get() { wget -q -T 20 -O - "$API?action=$1"; }
+COOKIE=''
+api_get() { wget -q -T 20 -O - --header "Cookie: cw_session=$COOKIE" "$API?action=$1"; }
 api_post() { # api_post ACTION [k=v&k=v]
 	wget -q -T 20 -O - --header 'Content-Type: application/x-cheryl' \
-		--post-data "action=$1${2:+&$2}" "$API"
+		--header "Cookie: cw_session=$COOKIE" --post-data "action=$1${2:+&$2}" "$API"
 }
+# login USER PASS: prints the session token, or nothing
+login() {
+	wget -q -S -T 20 -O /dev/null --header 'Content-Type: application/x-cheryl' \
+		--post-data "action=login&user=$1&pass=$2" "$API" 2>&1 |
+		sed -n 's/.*[Ss]et-[Cc]ookie: cw_session=\([0-9a-f]\{32\}\).*/\1/p'
+}
+# The test sets its own admin password, so it doesn't depend on the build's
+cheryl set ADMIN_PASS_SHA "$(pass_hash selftest-pass)"
+t_needs_login() { wget -q -S -T 10 -O /dev/null "$API?action=status" 2>&1 | grep -q '401'; }
+t_bad_login() { [ -z "$(login admin wrong-password)" ]; }
+t_login() { COOKIE=$(login admin selftest-pass); [ -n "$COOKIE" ]; }
+t_domain() { $P nslookup cruise-wifi.com "$1" | grep -q "Address.*$1"; }
+t_auto_running() { pid_alive "$RUN/autorate.pid" && [ -f "$RUN/autorate.state" ]; }
+auto_down() { sed -n "s/.*AUTO_DOWN='\([0-9]*\)'.*/\1/p" "$RUN/autorate.state" 2>/dev/null; }
+t_auto_below() { d=$(auto_down); [ -n "$d" ] && [ "$d" -le "$1" ] && [ "$d" -ge "$2" ]; }
+phone_load() { $P iperf3 -c 203.0.113.10 -R -t "$1" > /dev/null 2>&1; }
 
 up_addr() { sed -n "s/^UP_ADDR='\(.*\)'/\1/p" "$RUN/uplink.state" 2>/dev/null; }
 portal_is() { [ "$(cheryl portal check)" = "$1" ]; }
@@ -109,6 +126,9 @@ stage1() {
 	check "TTL fix rule loaded" t_ttl
 	check "CAKE on uplink egress" t_cake_up
 	check "CAKE on download IFB" t_cake_down
+	check "API requires a login" t_needs_login
+	check "wrong password is refused" t_bad_login
+	check "admin can log in" t_login
 	within 20 "status API answers" t_status
 	check "web page served at /" t_index
 	check "API rejects cross-site POST" t_csrf
@@ -117,6 +137,7 @@ stage1() {
 	within 60 "phone joins AP and gets a 192.168.77.x lease" t_phone_lan 192.168.77
 	check "router lists the phone's lease" t_lease
 	check "phone resolves cheryl.lan via the router" t_phone_dns 192.168.77.1
+	check "phone resolves cruise-wifi.com to the router" t_domain 192.168.77.1
 
 	within 30 "scan finds Lab-Hotel and Lab-Ship" t_scan
 	api_post join 'ssid=Lab-Hotel&psk=' > /dev/null
@@ -153,6 +174,19 @@ stage1() {
 	within 20 "router sees the internet on Lab-Ship" portal_is online
 	check "two networks saved" t_saved 2
 
+	# Auto fair sharing follows a ship link that slows down
+	api_post shaping 'mode=auto&max_down=40000&min_down=500&max_up=20000&min_up=300&fix_ttl=1' > /dev/null
+	within 15 "auto fair sharing running" t_auto_running
+	cheryl-lab speed 3000 > /dev/null
+	phone_load 30
+	check "auto limit settles under a 3 Mbit/s link ($(auto_down) kbit/s)" t_auto_below 3600 500
+	cheryl-lab speed 1500 > /dev/null
+	phone_load 30
+	check "auto limit follows it down to 1.5 Mbit/s ($(auto_down) kbit/s)" t_auto_below 1800 500
+	cheryl-lab speed 0 > /dev/null
+	phone_load 30
+	check "auto limit climbs back when the link frees up ($(auto_down) kbit/s)" t_auto_below 40000 2500
+
 	api_post ap 'ssid=Lab+Renamed&psk=&band=5&country=CA' > /dev/null
 	within 30 "AP renamed to 'Lab Renamed'" t_ap_ssid 'Lab Renamed'
 
@@ -166,6 +200,8 @@ stage1() {
 
 stage2() {
 	echo "== Stage 2: after reboot"
+	check "admin can log in" t_login
+	within 20 "auto fair sharing restarts after reboot" t_auto_running
 	check "root filesystem is read-only" t_ro_root
 	check "shaping setting kept" t_setting SHAPE_DOWN_KBIT 20000
 	check "AP name kept" t_setting AP_SSID 'Lab Renamed'
@@ -179,6 +215,7 @@ stage2() {
 
 stage3() {
 	echo "== Stage 3: after factory reset"
+	check "API requires a login again" t_needs_login
 	check "AP name back to default" t_setting AP_SSID "Cheryl's iPhone"
 	check "no saved networks" t_saved 0
 	within 20 "AP up with the default name" t_ap_ssid "Cheryl's iPhone"

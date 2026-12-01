@@ -168,6 +168,7 @@ dns_start() {
 	dhcp-authoritative
 	domain=lan
 	local=/lan/
+	address=/cruise-wifi.com/$LAN_IP
 	address=/cheryl.lan/$LAN_IP
 	address=/router.lan/$LAN_IP
 	cache-size=1000
@@ -359,6 +360,7 @@ uplink_start() {
 }
 
 uplink_stop() {
+	autorate_stop
 	kill_pidfile "$RUN/wpa_cli.pid"
 	kill_pidfile "$RUN/udhcpc.pid"
 	kill_pidfile "$RUN/wpa_supplicant.pid"
@@ -440,10 +442,17 @@ do_firewall() {
 do_shape() {
 	[ -n "$UP_IF" ] || return 0
 	iface_exists "$UP_IF" || return 0
+	autorate_stop
 	bw_up=unlimited
 	bw_down=unlimited
-	[ "${SHAPE_UP_KBIT:-0}" -gt 0 ] 2>/dev/null && bw_up="bandwidth ${SHAPE_UP_KBIT}kbit"
-	[ "${SHAPE_DOWN_KBIT:-0}" -gt 0 ] 2>/dev/null && bw_down="bandwidth ${SHAPE_DOWN_KBIT}kbit"
+	if [ "$SHAPE_MODE" = auto ]; then
+		# Start in the middle; cheryl-autorate moves it from there
+		bw_up="bandwidth $((AUTO_MAX_UP_KBIT / 2))kbit"
+		bw_down="bandwidth $((AUTO_MAX_DOWN_KBIT / 2))kbit"
+	else
+		[ "${SHAPE_UP_KBIT:-0}" -gt 0 ] 2>/dev/null && bw_up="bandwidth ${SHAPE_UP_KBIT}kbit"
+		[ "${SHAPE_DOWN_KBIT:-0}" -gt 0 ] 2>/dev/null && bw_down="bandwidth ${SHAPE_DOWN_KBIT}kbit"
+	fi
 
 	# Upload: share fairly between LAN hosts (nat = look through NAT)
 	tc qdisc replace dev "$UP_IF" root cake $bw_up besteffort dual-srchost nat ||
@@ -460,6 +469,18 @@ do_shape() {
 		log "ingress redirect failed on $UP_IF"
 	tc qdisc replace dev "$IFB" root cake $bw_down besteffort dual-dsthost nat ingress ||
 		log "CAKE ingress failed on $IFB"
+
+	if [ "$SHAPE_MODE" = auto ]; then
+		setsid /usr/sbin/cheryl-autorate < /dev/null > /dev/null 2>&1 &
+	fi
+}
+
+autorate_stop() {
+	pid=$(cat "$RUN/autorate.pid" 2>/dev/null)
+	# It runs in its own session: stop the whole pipeline
+	[ -n "$pid" ] && kill -TERM "-$pid" 2>/dev/null
+	kill "$pid" 2>/dev/null
+	rm -f "$RUN/autorate.pid" "$RUN/autorate.state"
 }
 
 # ---------------------------------------------------------------------------
@@ -585,9 +606,20 @@ do_status() {
 	kv mac_mode "$mac_mode"
 	printf '},"lan":{'
 	kv ip "$LAN_IP"
+	[ -f "$RUN/autorate.state" ] && . "$RUN/autorate.state"
 	printf '},"shaping":{'
+	kv mode "$SHAPE_MODE"; printf ','
 	kv down_kbit "$SHAPE_DOWN_KBIT"; printf ','
 	kv up_kbit "$SHAPE_UP_KBIT"; printf ','
+	kv auto_min_down "$AUTO_MIN_DOWN_KBIT"; printf ','
+	kv auto_max_down "$AUTO_MAX_DOWN_KBIT"; printf ','
+	kv auto_min_up "$AUTO_MIN_UP_KBIT"; printf ','
+	kv auto_max_up "$AUTO_MAX_UP_KBIT"; printf ','
+	kv auto_down "$AUTO_DOWN"; printf ','
+	kv auto_up "$AUTO_UP"; printf ','
+	kv auto_rtt "$AUTO_RTT"; printf ','
+	kv auto_base "$AUTO_BASE"; printf ','
+	kv auto_method "$AUTO_METHOD"; printf ','
 	kv fix_ttl "$FIX_TTL"
 	printf '},"clients":['
 	first=1
@@ -689,7 +721,7 @@ case "$cmd" in
 	unset) setting_unset "$1" ;;
 	factory-reset)
 		log "factory reset"
-		rm -f "$SETTINGS" "$WPA_CONF"
+		rm -f "$SETTINGS" "$WPA_CONF" "$SESSIONS"
 		sync
 		reboot
 		;;

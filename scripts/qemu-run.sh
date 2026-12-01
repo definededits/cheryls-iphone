@@ -21,6 +21,14 @@ DISK=${DISK:-$IMG/disk-run.img}
 WEB_PORT=${WEB_PORT:-8088}
 SSH_PORT=${SSH_PORT:-2222}
 
+# A/B (OTA) image: let the firmware stand-in pick the slot and kernel
+if [ -f "$IMG/ota-layout" ]; then
+	once=''
+	case "${QEMU_EXTRA:-}" in *-no-reboot*) once=--once ;; esac
+	exec python3 "$TOP/scripts/qemu-fw.py" --disk "$DISK" --host-bin "$O/host/bin" \
+		--append "${APPEND:-}" --web-port "$WEB_PORT" --ssh-port "$SSH_PORT" $once
+fi
+
 exec "$QEMU" -M virt -cpu max -smp 2 -m 512 -nographic \
 	-kernel "$IMG/zImage" \
 	-append "root=/dev/vda1 rootfstype=ext4 rootwait ro console=ttyAMA0 cheryl.data=/dev/vda2 ${APPEND:-}" \

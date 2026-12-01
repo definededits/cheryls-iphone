@@ -1,3 +1,2 @@
 # Custom packages for Cheryl's iPhone.
-# Add one line per package, for example:
-# source "$BR2_EXTERNAL_CHERYLS_IPHONE_PATH/package/portal/Config.in"
+source "$BR2_EXTERNAL_CHERYLS_IPHONE_PATH/package/cheryl-ota/Config.in"

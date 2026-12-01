@@ -98,6 +98,13 @@ settings persistence across reboots and factory reset.
 To click through it yourself (SSH tunnel, things to try), see
 [docs/qemu-lab.md](docs/qemu-lab.md).
 
+## OTA updates
+
+With `BR2_PACKAGE_CHERYL_OTA` (on by default for now), the card has two
+system slots, and `scripts/ota-push.sh <pi-ip>` pushes a new build over
+SSH. The Pi tries it once and rolls back if it fails its health check or
+hangs. See [docs/ota.md](docs/ota.md); `make qemu-ota-test` tests it.
+
 ## Hardware test
 
 [docs/hardware-test.md](docs/hardware-test.md) is the checklist for when

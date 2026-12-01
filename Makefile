@@ -7,7 +7,8 @@
 #
 #   make qemu       build the QEMU test image into output-qemu/
 #   make qemu-run   boot it (web page on http://localhost:8088)
-#   make qemu-test  boot it twice and run the on-device self-test
+#   make qemu-test  boot it three times and run the on-device self-test
+#   make qemu-ota-test  push updates to it and check commit and rollback
 
 TOP     := $(CURDIR)
 BR_DIR  := $(TOP)/buildroot
@@ -48,4 +49,7 @@ qemu-run:
 qemu-test:
 	O=$(QEMU_O) $(TOP)/scripts/qemu-test.sh
 
-.PHONY: all defconfig savedefconfig qemu qemu-run qemu-test
+qemu-ota-test:
+	O=$(QEMU_O) python3 $(TOP)/scripts/qemu-ota-test.py
+
+.PHONY: all defconfig savedefconfig qemu qemu-run qemu-test qemu-ota-test

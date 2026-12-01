@@ -1,0 +1,11 @@
+#!/bin/sh
+# OTA, end of boot: after a trial boot of a new slot, run the health check
+# and commit the slot (or roll back). Runs in the background so boot
+# doesn't wait for it.
+
+case "$1" in
+	start)
+		setsid /usr/sbin/cheryl-ota boot-check < /dev/null > /dev/null 2>&1 &
+		;;
+esac
+exit 0

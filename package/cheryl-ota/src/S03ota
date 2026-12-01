@@ -1,0 +1,29 @@
+#!/bin/sh
+# OTA, early boot: start the hardware watchdog, note that a trial boot of a
+# new slot really started, and install the build host's SSH key.
+
+case "$1" in
+	start)
+		# A hang (kernel or userspace) resets the board within ~15 s.
+		# After a trial boot, the reset lands on the committed slot.
+		if [ -c /dev/watchdog ]; then
+			start-stop-daemon -S -q -b -m -p /run/watchdog.pid \
+				--exec /sbin/watchdog -- -F -T 15 -t 5 /dev/watchdog
+		fi
+		/usr/sbin/cheryl-ota mark-boot 2>/dev/null
+		if [ -f /etc/cheryl/ota_authorized_keys ]; then
+			mkdir -p /data/ssh
+			touch /data/ssh/authorized_keys
+			while IFS= read -r k; do
+				[ -n "$k" ] || continue
+				grep -qxF "$k" /data/ssh/authorized_keys || echo "$k" >> /data/ssh/authorized_keys
+			done < /etc/cheryl/ota_authorized_keys
+			chmod 600 /data/ssh/authorized_keys
+		fi
+		;;
+	stop)
+		# Leave the watchdog running through shutdown; a stuck shutdown
+		# then still ends in a reset.
+		;;
+esac
+exit 0

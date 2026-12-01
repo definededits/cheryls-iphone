@@ -24,7 +24,7 @@ fail() { reply "${2:-400 Bad Request}" "{\"ok\":false,\"error\":$(json_str "$1")
 host=${HTTP_HOST%:*}
 case "$host" in
 	"$LAN_IP"|"$LAN_ADDR"|"$LAN_ALT_ADDR"|cheryl.lan|router.lan|localhost|127.0.0.1|10.0.2.15|'') ;;
-	*) fail "unexpected host" '403 Forbidden' ;;
+	*) [ -e "$RUN/debug" ] || fail "unexpected host" '403 Forbidden' ;;
 esac
 
 BODY=''

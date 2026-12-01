@@ -340,6 +340,11 @@ do_firewall() {
 	up=${UP_IF:-none}
 	mgmt=''
 	[ -n "$MGMT_IFACE" ] && mgmt="iifname \"$MGMT_IFACE\" tcp dport { 22, 80 } accept"
+	# Debug mode (cheryl-debug on the boot partition): reachable from the
+	# uplink side too, e.g. from your home LAN over Ethernet
+	[ -e "$RUN/debug" ] && mgmt="$mgmt
+	        iifname \"$up\" tcp dport { 22, 80 } accept
+	        iifname \"$up\" icmp type echo-request accept"
 	ttl=''
 	[ "$FIX_TTL" = 1 ] && ttl="oifname \"$up\" ip ttl set 64"
 	cat > "$RUN/firewall.nft" <<-EOF

@@ -37,6 +37,11 @@ if [ -L "$TARGET/etc/dropbear" ]; then
 	ln -sfn /data/dropbear "$TARGET/etc/dropbear"
 fi
 
+# Init script options live in /run (written by S00data, debug mode)
+mkdir -p "$TARGET/etc/default"
+ln -sfn /run/cheryl/dropbear.default "$TARGET/etc/default/dropbear"
+ln -sfn /run/cheryl/syslogd.default "$TARGET/etc/default/syslogd"
+
 # The router starts dnsmasq itself with a generated config (S41cheryl)
 rm -f "$TARGET/etc/init.d/S80dnsmasq"
 

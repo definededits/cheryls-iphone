@@ -67,11 +67,16 @@ file on the boot partition).
 On the router: `cheryl-ota status` shows the running and committed slots,
 each slot's version, and the last few update events.
 
-### If the Pi 3's firmware ignores tryboot
+### Confirmed on the Pi 3
 
-The tryboot flag is a newer firmware feature, documented mainly for the Pi 4
-and 5. The Pi 3's kernel passes it on, but whether its firmware honours it
-needs checking on the real board. If it doesn't, the Pi just reboots into
+On 2026-12-01 two pushes to the real Pi 3B (slot B, then back to A) each
+booted once through tryboot, passed the health check and committed, about
+2.5 minutes per update over Ethernet. So the Pi 3 firmware (the cut-down
+`start_cd.elf` Buildroot ships) honours both `tryboot` and `os_prefix`.
+
+### If some firmware ignores tryboot
+
+If a firmware ever doesn't honour it, the Pi just reboots into
 the old slot, and `cheryl-ota status` says
 `firmware didn't boot slot b; it may not support tryboot`. Then use:
 

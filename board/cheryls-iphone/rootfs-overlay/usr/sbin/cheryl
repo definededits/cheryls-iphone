@@ -46,14 +46,26 @@ do_roles() {
 		[ -z "$ap" ] && ap=$(echo "$onb" | sed -n 1p)
 	fi
 
+	# Uplink: a second USB adapter, else Ethernet if a cable is plugged in,
+	# else the built-in Wi-Fi, else Ethernet anyway
+	eth_link=0
+	[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] && [ "$MGMT_IFACE" != eth0 ] && eth_link=1
 	if [ -n "$UPLINK_IFACE" ]; then
 		iface_exists "$UPLINK_IFACE" && up=$UPLINK_IFACE
 	else
-		for i in $ext $onb; do
+		for i in $ext; do
 			[ "$i" = "$ap" ] && continue
 			up=$i
 			break
 		done
+		[ -z "$up" ] && [ $eth_link = 1 ] && up=eth0
+		if [ -z "$up" ]; then
+			for i in $onb; do
+				[ "$i" = "$ap" ] && continue
+				up=$i
+				break
+			done
+		fi
 	fi
 	if [ -n "$up" ] && ! iface_is_wifi "$up"; then
 		up_type=wired
@@ -63,22 +75,29 @@ do_roles() {
 		up_type=wired
 	fi
 
+	# Ethernet that isn't the uplink is a management port by default: an
+	# address from whatever it's plugged into, nothing routed or bridged.
+	# Bridging it into the LAN (ETH_LAN=1) would put our DHCP server on
+	# that network, so it's only for a cable straight to your own device.
 	lan_ports=''
-	for i in eth0; do
-		iface_exists "$i" || continue
-		[ "$i" = "$up" ] && continue
-		[ "$i" = "$MGMT_IFACE" ] && continue
-		lan_ports="$lan_ports $i"
-	done
+	mgmt=$MGMT_IFACE
+	if iface_exists eth0 && [ "$up" != eth0 ] && [ "$MGMT_IFACE" != eth0 ]; then
+		if [ "$ETH_LAN" = 1 ]; then
+			lan_ports=eth0
+		elif [ -z "$mgmt" ]; then
+			mgmt=eth0
+		fi
+	fi
 
 	{
 		echo "AP_IF='$ap'"
 		echo "UP_IF='$up'"
 		echo "UP_TYPE='$up_type'"
-		echo "LAN_PORTS='${lan_ports# }'"
+		echo "LAN_PORTS='$lan_ports'"
+		echo "MGMT_IF='$mgmt'"
 	} > "$RUN/roles"
-	AP_IF=$ap UP_IF=$up UP_TYPE=$up_type LAN_PORTS=${lan_ports# }
-	log "roles: ap=${ap:-none} uplink=${up:-none} ($up_type) lan-ports=${LAN_PORTS:-none}"
+	AP_IF=$ap UP_IF=$up UP_TYPE=$up_type LAN_PORTS=$lan_ports MGMT_IF=$mgmt
+	log "roles: ap=${ap:-none} uplink=${up:-none} ($up_type) lan-ports=${LAN_PORTS:-none} mgmt=${MGMT_IF:-none}"
 }
 
 # ---------------------------------------------------------------------------
@@ -339,7 +358,12 @@ uplink_restart() {
 do_firewall() {
 	up=${UP_IF:-none}
 	mgmt=''
-	[ -n "$MGMT_IFACE" ] && mgmt="iifname \"$MGMT_IFACE\" tcp dport { 22, 80 } accept"
+	# The management port answers SSH and the web page only in debug mode
+	# (or always, where the platform says so: QEMU)
+	if [ -n "$MGMT_IF" ] && { [ "$MGMT_OPEN" = 1 ] || [ -e "$RUN/debug" ]; }; then
+		mgmt="iifname \"$MGMT_IF\" tcp dport { 22, 80 } accept
+	        iifname \"$MGMT_IF\" icmp type echo-request accept"
+	fi
 	# Debug mode (cheryl-debug on the boot partition): reachable from the
 	# uplink side too, e.g. from your home LAN over Ethernet
 	[ -e "$RUN/debug" ] && mgmt="$mgmt
@@ -560,9 +584,22 @@ do_status() {
 # Whole stack
 # ---------------------------------------------------------------------------
 
+mgmt_start() {
+	[ -n "$MGMT_IF" ] || return 0
+	pid_alive "$RUN/udhcpc-mgmt.pid" && return 0
+	ip link set "$MGMT_IF" up
+	echo 1 > "/proc/sys/net/ipv6/conf/$MGMT_IF/disable_ipv6" 2>/dev/null
+	setsid udhcpc -f -i "$MGMT_IF" -t 4 -T 3 -A 10 -p "$RUN/udhcpc-mgmt.pid" \
+		-s /usr/lib/cheryl/udhcpc-mgmt -x "hostname:$UPLINK_HOSTNAME" \
+		< /dev/null > /dev/null 2>&1 &
+}
+
 do_start() {
+	# Bring Ethernet up early so its link state is known when roles are set
+	ip link set eth0 up 2>/dev/null
 	wait_for_adapters
 	do_roles
+	mgmt_start
 	lan_up
 	do_firewall
 	ap_start
@@ -575,6 +612,7 @@ do_start() {
 
 do_stop() {
 	kill_pidfile "$RUN/portal-watch.pid"
+	kill_pidfile "$RUN/udhcpc-mgmt.pid"
 	uplink_stop
 	ap_stop
 	kill_pidfile "$RUN/dnsmasq.pid"

@@ -47,6 +47,8 @@ BR2_PACKAGE_KMOD_TOOLS=y
 # --- Wi-Fi (same as the Pi; firmware is unused here but keeps parity) ---
 BR2_PACKAGE_LINUX_FIRMWARE=y
 BR2_PACKAGE_LINUX_FIRMWARE_MEDIATEK_MT76X2E=y
+# Common Realtek 8188/8192 USB dongles (e.g. rtl8192cu), as a spare radio
+BR2_PACKAGE_LINUX_FIRMWARE_RTL_81XX=y
 BR2_PACKAGE_USB_MODESWITCH=y
 BR2_PACKAGE_WIRELESS_REGDB=y
 BR2_PACKAGE_IW=y

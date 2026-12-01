@@ -90,7 +90,7 @@ done
 
 echo "== Router"
 [ -f "$RUN/roles" ] && . "$RUN/roles"
-echo "      roles: AP=${AP_IF:-none} uplink=${UP_IF:-none} ($UP_TYPE) lan-ports=${LAN_PORTS:-none}"
+echo "      roles: AP=${AP_IF:-none} uplink=${UP_IF:-none} ($UP_TYPE) lan-ports=${LAN_PORTS:-none} mgmt=${MGMT_IF:-none}"
 [ -f "$RUN/ap.state" ] && . "$RUN/ap.state"
 if [ "$AP_STATE" = up ]; then
 	pass "access point up: ${AP_BAND_USED} GHz channel $AP_CH"

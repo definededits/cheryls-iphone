@@ -1,12 +1,10 @@
 #!/bin/sh
-# QEMU only: management link on eth0 and the virtual hotel/ship/phone lab.
+# QEMU only: the virtual hotel/ship/phone lab. (cheryl brings up eth0 as
+# the management link.)
 
 case "$1" in
 	start)
 		printf "Starting test lab: "
-		ip link set eth0 up 2>/dev/null &&
-			udhcpc -i eth0 -b -q -t 5 -T 2 -p /run/mgmt-udhcpc.pid \
-				-s /usr/share/cheryl-lab/mgmt-udhcpc > /dev/null 2>&1
 		/usr/sbin/cheryl-lab start && echo "OK" || echo "FAIL"
 		;;
 	stop)

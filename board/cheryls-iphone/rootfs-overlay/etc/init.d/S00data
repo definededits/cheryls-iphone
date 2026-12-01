@@ -69,7 +69,7 @@ start() {
 	# /etc/default/{dropbear,syslogd} point here (read-only root)
 	mkdir -p /run/cheryl
 	: > /run/cheryl/dropbear.default
-	: > /run/cheryl/syslogd.default
+	echo 'SYSLOGD_ARGS="-C64"' > /run/cheryl/syslogd.default
 	if [ -e /run/cheryl/debug ]; then
 		echo 'DROPBEAR_ARGS="-B"' > /run/cheryl/dropbear.default
 		# Keep the log across a crash or hang: /data/messages, 2 x 256 KB

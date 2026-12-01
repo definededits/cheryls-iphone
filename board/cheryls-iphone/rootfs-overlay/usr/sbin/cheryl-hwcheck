@@ -16,18 +16,25 @@ pass() { PASSN=$((PASSN + 1)); echo "PASS  $*"; }
 warn() { WARNN=$((WARNN + 1)); echo "WARN  $*"; }
 fail() { FAILN=$((FAILN + 1)); echo "FAIL  $*"; }
 
-THROTTLED=/sys/devices/platform/soc/soc:firmware/get_throttled
 
+# Under-voltage from the rpi_volt hwmon sensor (the old get_throttled
+# file is deprecated and logs a kernel warning on every read)
 throttle_text() {
-	v=$(cat "$THROTTLED" 2>/dev/null) || { echo "unknown"; return; }
-	v=$((0x$v))
-	t=''
-	[ $((v & 0x1)) -ne 0 ] && t="$t under-voltage-now"
-	[ $((v & 0x2)) -ne 0 ] && t="$t freq-capped-now"
-	[ $((v & 0x4)) -ne 0 ] && t="$t throttled-now"
-	[ $((v & 0x10000)) -ne 0 ] && t="$t under-voltage-since-boot"
-	[ $((v & 0x40000)) -ne 0 ] && t="$t throttled-since-boot"
-	echo "${t:- ok}"
+	for h in /sys/class/hwmon/hwmon*; do
+		[ "$(cat "$h/name" 2>/dev/null)" = rpi_volt ] || continue
+		if [ "$(cat "$h/in0_lcrit_alarm" 2>/dev/null)" = 1 ]; then
+			echo " under-voltage-now"
+		else
+			n=$(grep -c 'Undervoltage detected' /data/messages 2>/dev/null || dmesg | grep -c 'Undervoltage detected')
+			if [ "${n:-0}" -gt 0 ]; then
+				echo " under-voltage-since-boot ($n times)"
+			else
+				echo " ok"
+			fi
+		fi
+		return
+	done
+	echo "unknown"
 }
 
 temp_c() {
@@ -113,7 +120,8 @@ echo "      temperature: $t C"
 [ "$t" != "?" ] && [ "$t" -ge 80 ] && warn "hot: the Pi throttles at 80-85 C"
 p=$(throttle_text)
 case "$p" in
-	*under-voltage*) fail "power:$p (use a 5 V / 3 A supply and a short, thick cable)" ;;
+	*under-voltage-now*) fail "power:$p (use a 5 V / 3 A supply and a short, thick cable)" ;;
+	*under-voltage*) warn "power:$p (brief dips; a shorter, thicker cable helps)" ;;
 	*throttled*|*capped*) warn "power/thermal:$p" ;;
 	unknown) ;;
 	*) pass "power ok, no throttling since boot" ;;

@@ -13,6 +13,10 @@ HOSTAPD_CTRL=/run/hostapd
 LAN_BR=br-lan
 IFB=ifb4up
 
+# Files in /run/cheryl must stay readable by dnsmasq (runs as nobody), even
+# when started from an SSH session (dropbear's umask is 077)
+umask 022
+
 mkdir -p "$RUN"
 
 log() {

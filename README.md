@@ -95,6 +95,9 @@ and a phone that joins the router. The self-test covers the AP, DHCP, DNS,
 portal detection and login through NAT, MAC cloning, CAKE, LAN readdressing,
 settings persistence across reboots and factory reset.
 
+To click through it yourself (SSH tunnel, things to try), see
+[docs/qemu-lab.md](docs/qemu-lab.md).
+
 ## Hardware test
 
 [docs/hardware-test.md](docs/hardware-test.md) is the checklist for when

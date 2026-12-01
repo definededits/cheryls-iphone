@@ -11,6 +11,8 @@
 # Apple's captive portal check page. Every DNS name resolves to it.
 #
 #   cheryl-lab start | stop | phone-restart | phone-renew
+#   cheryl-lab login     sign in to the Lab-Hotel portal as the phone would
+#   cheryl-lab logout    forget every signed-in MAC (portal comes back)
 
 . /usr/lib/cheryl/common.sh
 load_settings
@@ -124,8 +126,18 @@ case "$1" in
 		pid=$(cat $R/phone-udhcpc.pid 2>/dev/null)
 		[ -n "$pid" ] && kill -USR2 "$pid" && usleep 200000 && kill -USR1 "$pid"
 		;;
+	login)
+		# The phone's request goes through the router's NAT, so the hotel
+		# authorizes the router's uplink MAC, exactly as on a real trip.
+		$P wget -q -T 10 -O - http://10.88.0.1/cgi-bin/login | sed -n 's:.*<h1>\(.*\)</h1>.*:\1:p'
+		cheryl portal kick
+		;;
+	logout)
+		$H nft flush set ip portal authed && echo "Lab-Hotel forgot every MAC"
+		cheryl portal kick
+		;;
 	*)
-		echo "usage: $0 start|stop|phone-restart|phone-renew" >&2
+		echo "usage: $0 start|stop|phone-restart|phone-renew|login|logout" >&2
 		exit 1
 		;;
 esac

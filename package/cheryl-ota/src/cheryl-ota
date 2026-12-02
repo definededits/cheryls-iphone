@@ -221,7 +221,21 @@ do_mark_boot() {
 	if [ "$(state_get TO)" = "$cur" ]; then
 		sed -i 's/^TRIAL_BOOTED=0$/TRIAL_BOOTED=1/' "$STATE"
 		sync
+		# Safety net: if nothing confirms or rejects this trial boot in time
+		# (boot-check stuck, a service wedged without hanging the kernel),
+		# reboot; the firmware then goes back to the committed slot
+		setsid sh -c "sleep $(( ${OTA_HEALTH_TIMEOUT:-120} + 180 )); /usr/sbin/cheryl-ota trial-timeout" \
+			< /dev/null > /dev/null 2>&1 &
 	fi
+}
+
+do_trial_timeout() {
+	cur=$(current_slot) || exit 0
+	[ "$(state_get RESULT)" = pending ] && [ "$(state_get TO)" = "$cur" ] || exit 0
+	olog "trial of slot $cur never confirmed; rebooting into the committed slot"
+	history "trial of slot $cur timed out, rebooting"
+	sync
+	reboot
 }
 
 healthy() {
@@ -397,6 +411,7 @@ case "$cmd" in
 	write-boot) do_write_boot ;;
 	activate) do_activate "$@" ;;
 	mark-boot) do_mark_boot ;;
+	trial-timeout) do_trial_timeout ;;
 	boot-check) do_boot_check ;;
 	pull-check) do_pull_check ;;
 	pull-install) do_pull_install "$@" ;;

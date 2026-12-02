@@ -1,0 +1,17 @@
+# Lab blocklist (hosts format), like StevenBlack's
+127.0.0.1 localhost
+0.0.0.0 ads.example.com
+0.0.0.0 tracker.example.net
+0.0.0.0 pixel.example.org
+0.0.0.0 ads2.example.com
+0.0.0.0 ads3.example.com
+0.0.0.0 ads4.example.com
+0.0.0.0 ads5.example.com
+0.0.0.0 ads6.example.com
+0.0.0.0 ads7.example.com
+0.0.0.0 ads8.example.com
+0.0.0.0 ads9.example.com
+# must be ignored: redirects, junk
+1.2.3.4 bank.example.com
+0.0.0.0 bad$name.example.com
+0.0.0.0 localhost

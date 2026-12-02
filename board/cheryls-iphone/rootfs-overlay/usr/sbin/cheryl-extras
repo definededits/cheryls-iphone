@@ -1,0 +1,358 @@
+#!/bin/sh
+# cheryl-extras: the optional features, each off by default and switched on
+# from the web page (settings persist in /data/cheryl/settings.conf).
+#
+#   cheryl-extras run              background loop (started by `cheryl start`)
+#   cheryl-extras adblock-update   download and install the blocklist now
+#   cheryl-extras usage-sample     fold the latest traffic counters into totals
+#   cheryl-extras usage-save       write totals to /data
+#   cheryl-extras usage-reset      start counting from zero
+#   cheryl-extras usage-json       per-device totals as JSON
+#   cheryl-extras vpn-up | vpn-down | vpn-status
+#
+# Features:
+#   ADBLOCK_ENABLE        ad and tracker blocking (dnsmasq blocklist)
+#   USAGE_ENABLE          data used per device
+#   AUTORECONNECT_ENABLE  uplink watchdog: rejoin, renew, restart
+#   VPN_ENABLE            all LAN traffic through WireGuard to home
+#   OTA_PULL              updates from GitHub releases (see cheryl-ota)
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+ADBLOCK_HOSTS=$CONF_DIR/adblock.hosts
+ADBLOCK_META=$CONF_DIR/adblock.meta
+USAGE_SAVED=$CONF_DIR/usage
+USAGE_RUN=$RUN/usage.totals
+VPN_CONF=$CONF_DIR/wg0.conf
+VPN_TABLE=51820
+
+now() { date +%s; }
+
+online() {
+	[ "$(sed -n "s/^STATE='\(.*\)'/\1/p" "$RUN/portal.state" 2>/dev/null)" = online ]
+}
+
+# --- Ad blocking -----------------------------------------------------------
+
+adblock_update() {
+	[ "$ADBLOCK_ENABLE" = 1 ] || { echo "ad blocking is off"; return 1; }
+	tmp=$RUN/adblock.dl
+	if ! curl -fsSL --max-time 300 -o "$tmp" "$ADBLOCK_URL"; then
+		log "adblock: download failed from $ADBLOCK_URL"
+		echo "ADBLOCK_ERROR='download failed' ADBLOCK_TRIED='$(now)'" > "$RUN/adblock.state"
+		rm -f "$tmp"
+		return 1
+	fi
+	# Keep only "0.0.0.0 name" / "127.0.0.1 name" lines with plain host names,
+	# so a tampered list can only block names, never redirect them
+	tr -d '\r' < "$tmp" | awk '
+		($1 == "0.0.0.0" || $1 == "127.0.0.1") && NF >= 2 {
+			d = tolower($2)
+			if (d ~ /^[a-z0-9]([a-z0-9_.-]*[a-z0-9])?$/ && d ~ /\./ &&
+			    d != "localhost" && d != "localhost.localdomain" && !seen[d]++)
+				print "0.0.0.0 " d
+		}' > "$ADBLOCK_HOSTS.tmp"
+	rm -f "$tmp"
+	n=$(wc -l < "$ADBLOCK_HOSTS.tmp")
+	if [ "$n" -lt 10 ]; then
+		log "adblock: list had only $n usable entries, keeping the old one"
+		echo "ADBLOCK_ERROR='list looked empty' ADBLOCK_TRIED='$(now)'" > "$RUN/adblock.state"
+		rm -f "$ADBLOCK_HOSTS.tmp"
+		return 1
+	fi
+	sync
+	mv -f "$ADBLOCK_HOSTS.tmp" "$ADBLOCK_HOSTS"
+	echo "ADBLOCK_COUNT='$n' ADBLOCK_UPDATED='$(now)'" > "$ADBLOCK_META"
+	sync
+	rm -f "$RUN/adblock.state"
+	log "adblock: $n names blocked"
+	/usr/sbin/cheryl dns
+	echo "$n"
+}
+
+adblock_due() {
+	[ "$ADBLOCK_ENABLE" = 1 ] || return 1
+	[ -s "$ADBLOCK_HOSTS" ] || return 0
+	. "$ADBLOCK_META" 2>/dev/null
+	[ $(( $(now) - ${ADBLOCK_UPDATED:-0} )) -ge $(( ${ADBLOCK_REFRESH_DAYS:-7} * 86400 )) ]
+}
+
+# --- Data usage ------------------------------------------------------------
+
+# Current per-IP byte counters from nftables: "ip bytes"
+nft_counts() {
+	nft list set inet cheryl "$1" 2>/dev/null | tr ',{}' '\n\n\n' |
+		awk '$1 ~ /^[0-9.]+$/ { for (i = 2; i <= NF; i++) if ($i == "bytes") print $1, $(i + 1) }'
+}
+
+mac_of() {
+	awk -v ip="$1" '$3 == ip { print $2; exit }' "$RUN/dnsmasq.leases" 2>/dev/null
+}
+
+name_of() {
+	awk -v m="$1" '$2 == m { print ($4 == "*" ? "" : $4); exit }' "$RUN/dnsmasq.leases" 2>/dev/null
+}
+
+usage_load() {
+	[ -f "$USAGE_RUN" ] && return 0
+	if [ -f "$USAGE_SAVED" ]; then cp "$USAGE_SAVED" "$USAGE_RUN"; else echo "SINCE $(now)" > "$USAGE_RUN"; fi
+}
+
+usage_sample() {
+	[ "$USAGE_ENABLE" = 1 ] || return 0
+	usage_load
+	nft_counts usage_down > "$RUN/usage.now.down"
+	nft_counts usage_up > "$RUN/usage.now.up"
+	touch "$RUN/usage.last.down" "$RUN/usage.last.up"
+	# Delta since the last sample per IP (a counter that went down was
+	# reset by a firewall reload: count it from zero), folded into the
+	# per-MAC totals, so a device keeps its numbers across new leases
+	for dir in down up; do
+		awk 'FILENAME == ARGV[1] { last[$1] = $2; next }
+			{ d = $2 - (($1 in last) ? last[$1] : 0); if (d < 0) d = $2; if (d > 0) print $1, d }' \
+			"$RUN/usage.last.$dir" "$RUN/usage.now.$dir" > "$RUN/usage.delta.$dir"
+		cp "$RUN/usage.now.$dir" "$RUN/usage.last.$dir"
+	done
+	: > "$RUN/usage.delta"
+	for dir in down up; do
+		while read -r ip b; do
+			m=$(mac_of "$ip")
+			[ -n "$m" ] && echo "$m $dir $b" >> "$RUN/usage.delta"
+		done < "$RUN/usage.delta.$dir"
+	done
+	awk 'FILENAME == ARGV[1] { if ($2 == "down") dn[$1] += $3; else up[$1] += $3; seen[$1] = 1; next }
+		$1 == "SINCE" { print; next }
+		{ m = $1; print m, $2 + dn[m], $3 + up[m]; done[m] = 1 }
+		END { for (m in seen) if (!(m in done)) print m, dn[m] + 0, up[m] + 0 }' \
+		"$RUN/usage.delta" "$USAGE_RUN" > "$USAGE_RUN.tmp"
+	mv -f "$USAGE_RUN.tmp" "$USAGE_RUN"
+}
+
+usage_save() {
+	[ -f "$USAGE_RUN" ] || return 0
+	cp "$USAGE_RUN" "$USAGE_SAVED.tmp" && sync && mv -f "$USAGE_SAVED.tmp" "$USAGE_SAVED" && sync
+}
+
+usage_reset() {
+	echo "SINCE $(now)" > "$USAGE_RUN"
+	cp "$RUN/usage.now.down" "$RUN/usage.last.down" 2>/dev/null
+	cp "$RUN/usage.now.up" "$RUN/usage.last.up" 2>/dev/null
+	usage_save
+}
+
+usage_json() {
+	usage_load
+	since=$(awk '$1 == "SINCE" { print $2 }' "$USAGE_RUN")
+	printf '{"enabled":%s,"since":"%s","devices":[' "$([ "$USAGE_ENABLE" = 1 ] && echo true || echo false)" "$since"
+	first=1
+	sort -k2,2nr "$USAGE_RUN" | while read -r m d u; do
+		[ "$m" = SINCE ] && continue
+		[ $first = 1 ] || printf ','
+		first=0
+		printf '{"mac":"%s","name":%s,"down":%s,"up":%s}' "$m" "$(json_str "$(name_of "$m")")" "$d" "$u"
+	done
+	printf ']}\n'
+}
+
+# --- Auto-reconnect --------------------------------------------------------
+
+# Strikes: consecutive 20 s ticks something has been wrong
+wd_strike() { # wd_strike NAME -> prints the new count
+	n=$(( $(cat "$RUN/wd.$1" 2>/dev/null || echo 0) + 1 ))
+	echo $n > "$RUN/wd.$1"
+	echo $n
+}
+wd_clear() { rm -f "$RUN/wd.$1"; }
+
+watchdog_tick() {
+	[ "$AUTORECONNECT_ENABLE" = 1 ] || return 0
+	[ "$UP_TYPE" = wifi ] && [ -n "$UP_IF" ] || return 0
+	grep -q '^network=' "$WPA_CONF" 2>/dev/null || return 0
+	if ! pid_alive "$RUN/wpa_supplicant.pid"; then
+		log "auto-reconnect: wpa_supplicant isn't running, restarting the uplink"
+		/usr/sbin/cheryl uplink restart
+		return 0
+	fi
+	st=$(wpa_cli -p "$WPA_CTRL" -i "$UP_IF" status 2>/dev/null | sed -n 's/^wpa_state=//p')
+	if [ "$st" != COMPLETED ]; then
+		n=$(wd_strike assoc)
+		if [ "$n" = 3 ]; then
+			log "auto-reconnect: not associated for 1 min ($st), rescanning"
+			wpa_cli -p "$WPA_CTRL" -i "$UP_IF" reassociate > /dev/null
+		elif [ "$n" -ge 6 ]; then
+			log "auto-reconnect: still not associated after 2 min, restarting the uplink"
+			wd_clear assoc
+			/usr/sbin/cheryl uplink restart
+		fi
+		return 0
+	fi
+	wd_clear assoc
+	if [ ! -s "$RUN/uplink.state" ]; then
+		n=$(wd_strike addr)
+		if [ "$n" -ge 3 ]; then
+			log "auto-reconnect: associated but no address for 1 min, asking for a new lease"
+			wd_clear addr
+			pid=$(cat "$RUN/udhcpc.pid" 2>/dev/null)
+			[ -n "$pid" ] && kill -USR2 "$pid" 2>/dev/null && usleep 200000 && kill -USR1 "$pid" 2>/dev/null
+		fi
+		return 0
+	fi
+	wd_clear addr
+	state=$(sed -n "s/^STATE='\(.*\)'/\1/p" "$RUN/portal.state" 2>/dev/null)
+	if [ "$state" = offline ]; then
+		n=$(wd_strike offline)
+		if [ "$n" -ge 9 ]; then
+			log "auto-reconnect: connected but no internet for 3 min, reconnecting"
+			wd_clear offline
+			wpa_cli -p "$WPA_CTRL" -i "$UP_IF" reassociate > /dev/null
+		fi
+	else
+		wd_clear offline
+	fi
+}
+
+# --- VPN home (WireGuard) --------------------------------------------------
+
+vpn_field() { # vpn_field KEY -> value from the [Interface] section
+	awk -v k="$1" -F '=' '
+		/^\[/ { sec = $0; next }
+		sec == "[Interface]" { key = $1; gsub(/[ \t]/, "", key); if (key == k) { sub(/^[^=]*=[ \t]*/, ""); print; exit } }' "$VPN_CONF"
+}
+
+vpn_is_up() { ip link show wg0 > /dev/null 2>&1; }
+
+vpn_up() {
+	[ -s "$VPN_CONF" ] || { echo "no VPN configuration"; return 1; }
+	vpn_is_up && vpn_down quiet
+	addr=$(vpn_field Address | cut -d, -f1 | tr -d ' ')
+	dns=$(vpn_field DNS | cut -d, -f1 | tr -d ' ')
+	mtu=$(vpn_field MTU)
+	[ -n "$addr" ] || { echo "VPN configuration has no Address"; return 1; }
+	modprobe -q wireguard
+	ip link add wg0 type wireguard || return 1
+	# wg setconf takes only WireGuard's own keys: drop Address, DNS, MTU...
+	grep -viE '^[[:space:]]*(Address|DNS|MTU|Table|PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=' \
+		"$VPN_CONF" > "$RUN/wg0.setconf"
+	if ! wg setconf wg0 "$RUN/wg0.setconf"; then
+		rm -f "$RUN/wg0.setconf"
+		ip link del wg0
+		echo "VPN configuration rejected by wg"
+		return 1
+	fi
+	rm -f "$RUN/wg0.setconf"
+	ip addr add "$addr" dev wg0
+	# Ship and hotel links often have a smaller MTU than a home line
+	ip link set wg0 mtu "${mtu:-1380}" up
+	# Only traffic from the router's Wi-Fi goes through the tunnel; the
+	# router's own traffic (portal checks, the tunnel itself) stays direct
+	ip route replace default dev wg0 table $VPN_TABLE
+	ip rule del pref 100 2>/dev/null
+	ip rule add from "$(lan_prefix "$LAN_IP").0/24" lookup $VPN_TABLE pref 100
+	# dnsmasq asks the VPN's DNS server on behalf of the LAN: send that
+	# through the tunnel too, so lookups don't leak to the hotel
+	[ -n "$dns" ] && ip route replace "$dns/32" dev wg0
+	echo "VPN_UP='1' VPN_DNS='$dns' VPN_SINCE='$(now)'" > "$RUN/vpn.state"
+	/usr/sbin/cheryl firewall
+	/usr/sbin/cheryl dns
+	log "vpn: tunnel up"
+}
+
+vpn_down() {
+	dns=$(sed -n "s/.*VPN_DNS='\([0-9.]*\)'.*/\1/p" "$RUN/vpn.state" 2>/dev/null)
+	[ -n "$dns" ] && ip route del "$dns/32" dev wg0 2>/dev/null
+	ip rule del pref 100 2>/dev/null
+	ip route flush table $VPN_TABLE 2>/dev/null
+	ip link del wg0 2>/dev/null
+	rm -f "$RUN/vpn.state"
+	if [ "$1" != quiet ]; then
+		/usr/sbin/cheryl firewall
+		/usr/sbin/cheryl dns
+		log "vpn: tunnel down"
+	fi
+}
+
+vpn_status() {
+	if vpn_is_up; then
+		hs=$(wg show wg0 latest-handshakes 2>/dev/null | awk '{ print $2; exit }')
+		ep=$(wg show wg0 endpoints 2>/dev/null | awk '{ print $2; exit }')
+		age=-1
+		[ -n "$hs" ] && [ "$hs" != 0 ] && age=$(( $(now) - hs ))
+		echo "VPN_STATE='up' VPN_HANDSHAKE_AGE='$age' VPN_ENDPOINT='$ep'"
+	elif [ "$VPN_ENABLE" = 1 ]; then
+		if [ -s "$VPN_CONF" ]; then
+			echo "VPN_STATE='waiting' VPN_HANDSHAKE_AGE='-1' VPN_ENDPOINT=''"
+		else
+			echo "VPN_STATE='no-config' VPN_HANDSHAKE_AGE='-1' VPN_ENDPOINT=''"
+		fi
+	else
+		echo "VPN_STATE='off' VPN_HANDSHAKE_AGE='-1' VPN_ENDPOINT=''"
+	fi
+}
+
+vpn_tick() {
+	if [ "$VPN_ENABLE" != 1 ] || [ ! -s "$VPN_CONF" ]; then
+		vpn_is_up && vpn_down
+		return 0
+	fi
+	# Behind a captive portal the tunnel can't connect, and your phone has
+	# to reach the login page directly: keep it down until we're online
+	if online; then
+		vpn_is_up || vpn_up > /dev/null
+	else
+		vpn_is_up && vpn_down
+	fi
+}
+
+# --- OTA from GitHub ---------------------------------------------------------
+
+ota_tick() {
+	[ -x /usr/sbin/cheryl-ota ] || return 0
+	case "$OTA_PULL" in check|auto) ;; *) return 0 ;; esac
+	online || return 0
+	last=$(cat "$RUN/ota-pull.checked" 2>/dev/null || echo 0)
+	[ $(( $(now) - last )) -ge $(( ${OTA_CHECK_HOURS:-24} * 3600 )) ] || return 0
+	now > "$RUN/ota-pull.checked"
+	if /usr/sbin/cheryl-ota pull-check > /dev/null 2>&1 && [ "$OTA_PULL" = auto ]; then
+		log "ota: installing the update found on $OTA_PULL_URL"
+		/usr/sbin/cheryl-ota pull-install > /dev/null 2>&1
+	fi
+}
+
+# --- Loop --------------------------------------------------------------------
+
+run() {
+	echo $$ > "$RUN/extras.pid"
+	trap 'usage_save; rm -f "$RUN/extras.pid"; exit 0' TERM INT
+	tick=0
+	while :; do
+		load_settings
+		watchdog_tick
+		vpn_tick
+		[ $((tick % 3)) = 0 ] && usage_sample
+		[ $((tick % 15)) = 0 ] && usage_save
+		if [ $((tick % 30)) = 0 ] && online && adblock_due; then
+			adblock_update > /dev/null 2>&1
+		fi
+		[ $((tick % 15)) = 0 ] && ota_tick
+		tick=$((tick + 1))
+		sleep 20 &
+		wait $!
+	done
+}
+
+cmd=$1
+[ $# -gt 0 ] && shift
+case "$cmd" in
+	run) run ;;
+	adblock-update) adblock_update ;;
+	usage-sample) usage_sample ;;
+	usage-save) usage_save ;;
+	usage-reset) usage_reset ;;
+	usage-json) usage_json ;;
+	vpn-up) vpn_up ;;
+	vpn-down) vpn_down ;;
+	vpn-status) vpn_status ;;
+	tick) watchdog_tick; vpn_tick; usage_sample ;;
+	*) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

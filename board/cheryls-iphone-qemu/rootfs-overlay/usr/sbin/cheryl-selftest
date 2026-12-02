@@ -68,6 +68,30 @@ t_domain() { $P nslookup cruise-wifi.com "$1" | grep -q "Address.*$1"; }
 t_auto_running() { pid_alive "$RUN/autorate.pid" && [ -f "$RUN/autorate.state" ]; }
 auto_down() { sed -n "s/.*AUTO_DOWN='\([0-9]*\)'.*/\1/p" "$RUN/autorate.state" 2>/dev/null; }
 t_auto_below() { d=$(auto_down); [ -n "$d" ] && [ "$d" -le "$1" ] && [ "$d" -ge "$2" ]; }
+extras() { api_post extras "$1" > /dev/null; }
+status_has() { api_get status | grep -q "$1"; }
+lan_ip() { sed -n "s/^LAN_IP='\(.*\)'/\1/p" "$RUN/lan"; }
+t_blocked() { $P nslookup "$1" "$(lan_ip)" 2>/dev/null | grep -q 'Address.*0\.0\.0\.0'; }
+t_not_blocked() { $P nslookup "$1" "$(lan_ip)" 2>/dev/null | grep -q 'Address.*203\.0\.113\.10'; }
+phone_mac() { $P cat /sys/class/net/wlan3/address; }
+usage_down_of() { /usr/sbin/cheryl-extras usage-json | tr '{' '\n' | grep "\"$1\"" | sed -n 's/.*"down":\([0-9]*\).*/\1/p'; }
+t_usage_at_least() { cheryl-extras usage-sample; d=$(usage_down_of "$(phone_mac)"); [ -n "$d" ] && [ "$d" -ge "$1" ]; }
+phone_ip_seen() { phone_get http://203.0.113.10/cgi-bin/ip; }
+t_seen_as() { [ "$(phone_ip_seen)" = "$1" ]; }
+t_seen_not() { s=$(phone_ip_seen); [ -n "$s" ] && [ "$s" != "$1" ]; }
+t_vpn_up() { /usr/sbin/cheryl-extras vpn-status | grep -q "VPN_STATE='up'"; }
+t_vpn_off() { ! ip link show wg0 > /dev/null 2>&1; }
+t_wpa_back() { pid_alive "$RUN/wpa_supplicant.pid" && t_joined "$1"; }
+t_dns_via_vpn() { grep -q '^server=198.51.100.1' "$RUN/dnsmasq.conf"; }
+
+auto_avg_under_load() {
+	phone_load 40 &
+	lp=$!
+	sleep 30
+	AVG=$(for i in 1 2 3 4 5 6 7 8 9 10; do auto_down; sleep 1; done | awk '{ t += $1; n++ } END { printf "%d", n ? t / n : 0 }')
+	wait $lp
+}
+t_avg_between() { [ "$AVG" -le "$1" ] && [ "$AVG" -ge "$2" ]; }
 phone_load() { $P iperf3 -c 203.0.113.10 -R -t "$1" > /dev/null 2>&1; }
 
 up_addr() { sed -n "s/^UP_ADDR='\(.*\)'/\1/p" "$RUN/uplink.state" 2>/dev/null; }
@@ -148,6 +172,13 @@ stage1() {
 	within 20 "router sees the internet after login" portal_is online
 	within 20 "phone reaches the internet" t_phone_online
 
+	# The hotel forgets the login (session expired): the page says so
+	cheryl-lab logout > /dev/null
+	within 30 "portal session expiry noticed" sh -c 'cheryl portal check | grep -q portal && [ -s /run/cheryl/portal.expired ]'
+	check "status reports when the login expired" status_has '"portal_expired":"[0-9]'
+	cheryl-lab login > /dev/null
+	within 30 "back online after signing in again" portal_is online
+
 	# MAC clone: a new MAC isn't logged in, the original one still is
 	hw=$(mac_now)
 	api_post mac 'mode=custom&mac=02:11:22:33:44:55' > /dev/null
@@ -177,15 +208,60 @@ stage1() {
 	# Auto fair sharing follows a ship link that slows down
 	api_post shaping 'mode=auto&max_down=40000&min_down=500&max_up=20000&min_up=300&fix_ttl=1' > /dev/null
 	within 15 "auto fair sharing running" t_auto_running
+	# The limit hunts around the link speed: judge the average of the last
+	# 10 s of a 40 s download
 	cheryl-lab speed 3000 > /dev/null
-	phone_load 30
-	check "auto limit settles under a 3 Mbit/s link ($(auto_down) kbit/s)" t_auto_below 3600 500
+	auto_avg_under_load
+	check "auto limit settles near a 3 Mbit/s link (avg $AVG kbit/s)" t_avg_between 3600 1500
 	cheryl-lab speed 1500 > /dev/null
-	phone_load 30
-	check "auto limit follows it down to 1.5 Mbit/s ($(auto_down) kbit/s)" t_auto_below 1800 500
+	auto_avg_under_load
+	check "auto limit follows it down to 1.5 Mbit/s (avg $AVG kbit/s)" t_avg_between 1800 700
 	cheryl-lab speed 0 > /dev/null
 	phone_load 30
 	check "auto limit climbs back when the link frees up ($(auto_down) kbit/s)" t_auto_below 40000 2500
+
+	echo "== Extras (each off by default)"
+	check "extras are off by default" status_has '"adblock":"0","adblock_count":"[0-9]*","adblock_updated":"[0-9]*","adblock_error":"","usage":"0","autoreconnect":"0"'
+	check "no VPN interface while the VPN is off" t_vpn_off
+	check "ad not blocked while ad blocking is off" t_not_blocked ads.example.com
+
+	extras 'adblock=1'
+	within 30 "blocklist downloaded" sh -c '[ -s /data/cheryl/adblock.hosts ]'
+	within 15 "ads blocked for the phone" t_blocked ads.example.com
+	check "trackers blocked too" t_blocked tracker.example.net
+	check "list entries that redirect are ignored" t_not_blocked bank.example.com
+	check "other names still resolve" t_not_blocked www.example.com
+	extras 'adblock=0'
+	within 15 "ads resolve again when switched off" t_not_blocked ads.example.com
+
+	extras 'usage=1'
+	within 15 "usage counters in the firewall" sh -c 'nft list set inet cheryl usage_down > /dev/null'
+	phone_get http://203.0.113.10/2mb.bin > /dev/null
+	phone_get http://203.0.113.10/2mb.bin > /dev/null
+	check "phone's 4 MB download counted ($(cheryl-extras usage-sample; usage_down_of "$(phone_mac)") bytes)" t_usage_at_least 4000000
+	cheryl-extras usage-save
+	check "usage saved to /data" sh -c 'grep -q "$(ip netns exec phone cat /sys/class/net/wlan3/address)" /data/cheryl/usage'
+
+	extras 'autoreconnect=1'
+	kill "$(cat /run/cheryl/wpa_supplicant.pid)"
+	within 90 "auto-reconnect restores the uplink after wpa_supplicant dies" t_wpa_back 192.168.77
+	within 30 "online again" portal_is online
+
+	up_ip=$(up_addr); up_ip=${up_ip%/*}
+	check "without VPN the internet sees the router ($up_ip)" t_seen_as "$up_ip"
+	wget -q -O - --header 'Content-Type: application/x-cheryl' --header "Cookie: cw_session=$COOKIE" \
+		--post-data "action=vpn-config&config=$(sed 's/%/%25/g; s/+/%2B/g; s/=/%3D/g; s/&/%26/g' /run/lab/wg-client.conf | awk '{ printf "%s%%0A", $0 }' | sed 's/ /%20/g')" "$API" > /dev/null
+	check "VPN configuration saved" sh -c '[ -s /data/cheryl/wg0.conf ]'
+	extras 'vpn=1'
+	within 60 "VPN tunnel up" t_vpn_up
+	within 20 "with VPN the internet sees your home (198.51.100.2)" t_seen_as 198.51.100.2
+	check "DNS goes through the tunnel" t_dns_via_vpn
+	within 30 "status shows the VPN" status_has '"vpn_state":"up"'
+	extras 'vpn=0'
+	within 60 "VPN off again" t_vpn_off
+	within 20 "traffic direct again" t_seen_as "$up_ip"
+	extras 'vpn=1'
+	within 60 "VPN back on (kept on for the reboot test)" t_vpn_up
 
 	api_post ap 'ssid=Lab+Renamed&psk=&band=5&country=CA' > /dev/null
 	within 30 "AP renamed to 'Lab Renamed'" t_ap_ssid 'Lab Renamed'
@@ -207,6 +283,9 @@ stage2() {
 	check "AP name kept" t_setting AP_SSID 'Lab Renamed'
 	within 20 "AP comes back as 'Lab Renamed'" t_ap_ssid 'Lab Renamed'
 	check "two networks still saved" t_saved 2
+	check "extras switches kept" status_has '"usage":"1","autoreconnect":"1"'
+	within 90 "VPN comes back by itself after reboot" t_vpn_up
+	check "data usage kept across the reboot" t_usage_at_least 4000000
 	within 60 "uplink rejoins Lab-Ship on its own" t_joined 192.168.77
 	within 30 "router is online" portal_is online
 	check "SSH host key kept across reboots" t_hostkey
@@ -217,6 +296,8 @@ stage3() {
 	echo "== Stage 3: after factory reset"
 	check "API requires a login again" t_needs_login
 	check "AP name back to default" t_setting AP_SSID "Cheryl's iPhone"
+	check "VPN configuration and usage wiped" sh -c '[ ! -e /data/cheryl/wg0.conf ] && [ ! -e /data/cheryl/usage ]'
+	check "extras off again" t_vpn_off
 	check "no saved networks" t_saved 0
 	within 20 "AP up with the default name" t_ap_ssid "Cheryl's iPhone"
 }

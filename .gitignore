@@ -6,3 +6,4 @@
 /board/cheryls-iphone/ota/authorized_keys
 __pycache__/
 /board/cheryls-iphone/local.conf
+/board/cheryls-iphone/ota/signing.pub

@@ -4,7 +4,10 @@
 #   POST action=login (user, pass) | logout
 #   GET  ?action=status | scan | networks
 #   POST action=join | forget | portal-check | ap | shaping | mac |
-#        admin-password | restart | reboot | factory-reset
+#        admin-password | restart | reboot | factory-reset |
+#        extras (toggles) | vpn-config | adblock-update | usage-reset |
+#        ota-check | ota-install
+#   GET  ?action=usage
 #
 # Everything but login needs the session cookie a login sets. It lasts a
 # year, so each device logs in once.
@@ -146,6 +149,9 @@ if [ "$REQUEST_METHOD" != POST ]; then
 			done < "$RUN/scan.txt"
 			reply '200 OK' "$out]}"
 			;;
+		usage)
+			reply '200 OK' "$(/usr/sbin/cheryl-extras usage-json)"
+			;;
 		networks)
 			wifi_uplink
 			out='{"ok":true,"networks":['
@@ -262,6 +268,71 @@ case "$action" in
 		setting_set FIX_TTL "$ttl"
 		/usr/sbin/cheryl shape
 		/usr/sbin/cheryl firewall
+		ok
+		;;
+	extras)
+		# Any of: adblock, usage, autoreconnect, vpn = 0|1; ota_pull = off|check|auto
+		changed=''
+		for k in adblock usage autoreconnect vpn; do
+			v=$(param $k)
+			[ -z "$v" ] && continue
+			case "$v" in 0|1) ;; *) fail "$k must be 0 or 1" ;; esac
+			case $k in
+				adblock) setting_set ADBLOCK_ENABLE "$v" ;;
+				usage) setting_set USAGE_ENABLE "$v" ;;
+				autoreconnect) setting_set AUTORECONNECT_ENABLE "$v" ;;
+				vpn) setting_set VPN_ENABLE "$v" ;;
+			esac
+			changed="$changed $k"
+		done
+		v=$(param ota_pull)
+		if [ -n "$v" ]; then
+			case "$v" in off|check|auto) setting_set OTA_PULL "$v"; changed="$changed ota" ;; *) fail "ota_pull must be off, check or auto" ;; esac
+		fi
+		log "web: extras changed:$changed"
+		case "$changed" in *usage*) bg "/usr/sbin/cheryl firewall; /usr/sbin/cheryl-extras usage-sample" ;; esac
+		case "$changed" in *adblock*)
+			if [ "$(param adblock)" = 1 ] && [ ! -s "$CONF_DIR/adblock.hosts" ]; then
+				bg "/usr/sbin/cheryl-extras adblock-update"
+			else
+				bg /usr/sbin/cheryl dns
+			fi ;;
+		esac
+		case "$changed" in *vpn*|*autoreconnect*) bg "/usr/sbin/cheryl-extras tick" ;; esac
+		case "$changed" in *ota*) rm -f "$RUN/ota-pull.checked" ;; esac
+		ok
+		;;
+	vpn-config)
+		conf=$(param config)
+		[ ${#conf} -le 4000 ] || fail "configuration too long"
+		printf '%s\n' "$conf" | tr -d '\r' > "$RUN/wg0.new"
+		grep -q '^\[Interface\]' "$RUN/wg0.new" && grep -q '^\[Peer\]' "$RUN/wg0.new" &&
+			grep -qi '^[[:space:]]*PrivateKey' "$RUN/wg0.new" && grep -qi '^[[:space:]]*Endpoint' "$RUN/wg0.new" ||
+			{ rm -f "$RUN/wg0.new"; fail "that doesn't look like a WireGuard configuration ([Interface], [Peer], PrivateKey, Endpoint)"; }
+		mkdir -p "$CONF_DIR"
+		chmod 600 "$RUN/wg0.new"
+		mv -f "$RUN/wg0.new" "$CONF_DIR/wg0.conf"
+		sync
+		log "web: VPN configuration saved"
+		bg "/usr/sbin/cheryl-extras vpn-down; /usr/sbin/cheryl-extras tick"
+		ok
+		;;
+	adblock-update)
+		n=$(/usr/sbin/cheryl-extras adblock-update 2>/dev/null) || fail "couldn't update the blocklist (online, and ad blocking on?)"
+		ok "\"count\":$(json_str "$n")"
+		;;
+	usage-reset)
+		/usr/sbin/cheryl-extras usage-reset
+		ok
+		;;
+	ota-check)
+		[ -x /usr/sbin/cheryl-ota ] || fail "this build has no OTA"
+		r=$(/usr/sbin/cheryl-ota pull-check 2>&1 | tail -n 1)
+		ok "\"result\":$(json_str "$r")"
+		;;
+	ota-install)
+		[ -x /usr/sbin/cheryl-ota ] || fail "this build has no OTA"
+		bg /usr/sbin/cheryl-ota pull-install
 		ok
 		;;
 	admin-password)

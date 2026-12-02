@@ -42,6 +42,9 @@ button:disabled { opacity: .5; }
 label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 14px; }
 input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--bg); color: var(--text); font: inherit; }
+.toggle { padding: 10px 0 2px; }
+.toggle label { display: flex; gap: 10px; align-items: center; margin: 0; color: var(--text); font-size: 16px; }
+.toggle input { width: 22px; height: 22px; flex: none; }
 .net { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .net:last-child { border-bottom: 0; }
 .net small { color: var(--muted); display: block; }
@@ -107,6 +110,43 @@ input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px sol
 <section>
   <h2>Connected devices</h2>
   <div id="clients"><p class="hint">None.</p></div>
+  <div id="usagebox" style="display:none">
+    <p class="hint" id="usagesince"></p>
+    <div class="actions"><button class="secondary" id="usagereset">Reset counters</button></div>
+  </div>
+</section>
+
+<section>
+  <h2>Extras</h2>
+  <p class="hint" style="margin-top:0">All off unless you switch them on. Settings are kept across reboots.</p>
+
+  <div class="toggle"><label><input type="checkbox" id="x-adblock"> Block ads and trackers</label></div>
+  <p class="hint" id="adblockinfo"></p>
+  <div class="actions" id="adblockact" style="display:none"><button class="secondary" id="adblockupd">Update list now</button></div>
+
+  <div class="toggle"><label><input type="checkbox" id="x-usage"> Count data used per device</label></div>
+
+  <div class="toggle"><label><input type="checkbox" id="x-autoreconnect"> Reconnect automatically when the hotel or ship Wi-Fi drops</label></div>
+
+  <div class="toggle"><label><input type="checkbox" id="x-vpn"> VPN home (all devices go through your home internet)</label></div>
+  <p class="hint" id="vpninfo"></p>
+  <details id="vpncfg">
+    <summary>VPN configuration</summary>
+    <p class="hint">Paste the [Interface]/[Peer] block printed by scripts/vpn-server-setup.sh on your home server.</p>
+    <textarea id="vpnconf" rows="9" style="width:100%;font:13px monospace;border-radius:10px;padding:8px;background:var(--bg);color:var(--text);border:1px solid var(--line)"></textarea>
+    <div class="actions"><button id="vpnsave">Save configuration</button></div>
+  </details>
+
+  <div id="otabox">
+    <label for="x-ota">Updates from GitHub</label>
+    <select id="x-ota">
+      <option value="off">Off</option>
+      <option value="check">Check daily, I'll install</option>
+      <option value="auto">Install automatically (reboots for ~2 min)</option>
+    </select>
+    <p class="hint" id="otainfo"></p>
+    <div class="actions"><button class="secondary" id="otacheck">Check now</button><button id="otainstall" style="display:none">Install update</button></div>
+  </div>
 </section>
 
 <section>
@@ -212,8 +252,10 @@ function render(s) {
   b.className = 'banner ' + st;
   // Only ever link to http(s) URLs taken from the portal's redirect
   const purl = /^https?:\/\//i.test(s.internet.portal_url) ? s.internet.portal_url : 'http://neverssl.com';
-  if (st === 'online') b.innerHTML = 'Online<p>Every device on this Wi-Fi is sharing the connection.</p>';
-  else if (st === 'portal') b.innerHTML = 'Login needed<p>The hotel or ship wants you to sign in once. Do it from this phone and every device gets online.</p>' +
+  const x = s.extras || {};
+  const expired = x.portal_expired ? 'Your login expired at ' + new Date(Number(x.portal_expired) * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '. Sign in again. ' : '';
+  if (st === 'online') b.innerHTML = 'Online<p>Every device on this Wi-Fi is sharing the connection' + (x.vpn_state === 'up' ? ', through your VPN home.' : '.') + '</p>';
+  else if (st === 'portal') b.innerHTML = (expired ? 'Login expired' : 'Login needed') + '<p>' + expired + 'The hotel or ship wants you to sign in once. Do it from this phone and every device gets online.</p>' +
     `<div class="actions"><a class="btn" href="${esc(purl)}" target="_blank" rel="noopener">Open login page</a>` +
     `<a class="btn" style="background:transparent;color:inherit;border:1px solid currentColor" href="http://neverssl.com" target="_blank" rel="noopener">Try neverssl.com</a></div>`;
   else if (st === 'nolink') b.innerHTML = 'Not connected<p>Pick the hotel or ship network below.</p>';
@@ -225,7 +267,10 @@ function render(s) {
   $('scan').disabled = u.type !== 'wifi';
   $('macnow').innerHTML = `<span>Now using</span><span>${esc(u.mac)}${u.mac_mode === 'hardware' ? ' (adapter)' : ''}</span>`;
 
+  renderExtras(x);
+  if (x.usage === '1') loadUsage(s.clients); else
   $('clients').innerHTML = s.clients.length ? s.clients.map(c => row(c.name || c.mac, c.ip)).join('') : '<p class="hint">None.</p>';
+  $('usagebox').style.display = x.usage === '1' ? 'block' : 'none';
 
   const a = s.ap;
   if (!$('ap-ssid').matches(':focus') && !$('ap-ssid').dataset.touched) {
@@ -248,6 +293,44 @@ function render(s) {
   $('system').innerHTML = row('Router Wi-Fi', (a.state === 'up' ? a.band + ' GHz, channel ' + a.channel : a.state)) +
     row('Router address', s.lan.ip) + row('Up for', up < 60 ? up + ' min' : Math.floor(up / 60) + ' h ' + (up % 60) + ' min') +
     row('Version', s.version);
+}
+
+const fmtBytes = (b) => { b = Number(b) || 0; return b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b / 1e6).toFixed(1) + ' MB' : Math.round(b / 1e3) + ' kB'; };
+const ago = (t) => { const m = Math.round((Date.now() / 1000 - Number(t)) / 60); return m < 60 ? m + ' min ago' : m < 2880 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' days ago'; };
+
+async function loadUsage(clients) {
+  try {
+    const u = await get('usage');
+    const byMac = {}; clients.forEach(c => byMac[c.mac] = c);
+    const rows = u.devices.map(d => {
+      const c = byMac[d.mac];
+      return row((c && c.name) || d.name || d.mac, '↓ ' + fmtBytes(d.down) + ' ↑ ' + fmtBytes(d.up) + (c ? '' : ' (gone)'));
+    });
+    clients.filter(c => !u.devices.find(d => d.mac === c.mac)).forEach(c => rows.push(row(c.name || c.mac, '↓ 0 ↑ 0')));
+    const tot = u.devices.reduce((a, d) => a + Number(d.down) + Number(d.up), 0);
+    $('clients').innerHTML = (rows.join('') || '<p class="hint">None.</p>') + row('Total', fmtBytes(tot));
+    $('usagesince').textContent = u.since ? 'Counting since ' + new Date(Number(u.since) * 1000).toLocaleString() + '.' : '';
+  } catch (e) {}
+}
+
+function renderExtras(x) {
+  const busy = $('x-adblock').dataset.busy;
+  if (!busy) {
+    $('x-adblock').checked = x.adblock === '1'; $('x-usage').checked = x.usage === '1';
+    $('x-autoreconnect').checked = x.autoreconnect === '1'; $('x-vpn').checked = x.vpn === '1';
+    if (!$('x-ota').matches(':focus')) $('x-ota').value = ['check', 'auto'].includes(x.ota_pull) ? x.ota_pull : 'off';
+  }
+  $('adblockinfo').textContent = x.adblock !== '1' ? '' : x.adblock_error ? 'Blocklist: ' + x.adblock_error + '.' :
+    x.adblock_count ? Number(x.adblock_count).toLocaleString() + ' names blocked, updated ' + ago(x.adblock_updated) + '.' : 'Downloading the blocklist…';
+  $('adblockact').style.display = x.adblock === '1' ? 'flex' : 'none';
+  const vs = {up: 'Connected' + (Number(x.vpn_handshake_age) >= 0 ? ' (last handshake ' + x.vpn_handshake_age + ' s ago)' : ', waiting for the server'),
+    waiting: 'Waiting until the hotel or ship connection is online', 'no-config': 'Paste a configuration below first', off: ''};
+  $('vpninfo').textContent = x.vpn === '1' ? (vs[x.vpn_state] || x.vpn_state) : '';
+  $('otabox').style.display = x.ota_pull === 'unavailable' ? 'none' : 'block';
+  $('otainfo').textContent = (x.ota_error ? x.ota_error + '. ' : '') +
+    (x.ota_available === '1' ? 'Update available: ' + x.ota_new_version + '.' : x.ota_checked ? 'Up to date as of ' + ago(x.ota_checked) + '.' : '') +
+    (x.ota_result === 'rolled-back' ? ' The last update was rolled back.' : '');
+  $('otainstall').style.display = x.ota_available === '1' ? 'inline-block' : 'none';
 }
 
 async function refresh() {
@@ -342,6 +425,33 @@ $('reset').onclick = async () => {
   if (!confirm('Erase all settings and saved networks?')) return;
   await post('factory-reset', {confirm: 'yes'}).catch(e => toast(e.message));
   toast('Resetting. Reconnect to "Cheryl\'s iPhone" in a minute.');
+};
+
+['adblock', 'usage', 'autoreconnect', 'vpn'].forEach(k => $('x-' + k).onchange = async () => {
+  $('x-adblock').dataset.busy = 1;
+  try { await post('extras', {[k]: $('x-' + k).checked ? '1' : '0'}); toast('Saved'); }
+  catch (e) { toast(e.message); }
+  delete $('x-adblock').dataset.busy; setTimeout(refresh, 1500);
+});
+$('x-ota').onchange = async () => {
+  try { await post('extras', {ota_pull: $('x-ota').value}); toast('Saved'); } catch (e) { toast(e.message); }
+};
+$('adblockupd').onclick = async () => {
+  toast('Updating the blocklist…');
+  try { const j = await post('adblock-update'); toast(Number(j.count).toLocaleString() + ' names blocked'); refresh(); }
+  catch (e) { toast(e.message); }
+};
+$('usagereset').onclick = async () => { if (confirm('Reset every device to zero?')) { await post('usage-reset').catch(e => toast(e.message)); refresh(); } };
+$('vpnsave').onclick = async () => {
+  try { await post('vpn-config', {config: $('vpnconf').value}); $('vpnconf').value = ''; toast('VPN configuration saved'); }
+  catch (e) { toast(e.message); }
+};
+$('otacheck').onclick = async () => {
+  try { const j = await post('ota-check'); toast(j.result); refresh(); } catch (e) { toast(e.message); }
+};
+$('otainstall').onclick = async () => {
+  if (!confirm('Install the update? The router reboots and is back in about 2 minutes.')) return;
+  try { await post('ota-install'); toast('Installing… the router will reboot.'); } catch (e) { toast(e.message); }
 };
 
 $('loginform').onsubmit = async (ev) => {

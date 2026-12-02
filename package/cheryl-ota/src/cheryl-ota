@@ -11,6 +11,8 @@
 #   cheryl-ota activate [--direct] [--test-fail|--test-hang]
 #                                     reboot into the target slot once
 #   cheryl-ota boot-check             health check, then commit or roll back
+#   cheryl-ota pull-check             look for a newer signed release at OTA_PULL_URL
+#   cheryl-ota pull-install           download, verify and activate it
 #
 # Slot state lives on the boot partition: config.txt names the committed
 # slot (os_prefix=a/ or b/), tryboot.txt the one to try once. History and
@@ -18,6 +20,7 @@
 
 [ -f /etc/cheryl/ota.conf ] && . /etc/cheryl/ota.conf
 . /usr/lib/cheryl/common.sh
+load_settings
 
 STATE_DIR=/data/ota
 STATE=$STATE_DIR/state
@@ -306,6 +309,85 @@ do_boot_check() {
 	olog "slot $cur passed its health check and is now permanent"
 }
 
+# ---------------------------------------------------------------------------
+# Pulling releases (OTA from anywhere)
+#
+# A release is four files next to each other at OTA_PULL_URL:
+#   cheryl-ota.manifest      KEY=value lines (VERSION, BUILD_EPOCH, ROOTFS_*,
+#                            BOOT_*), see scripts/ota-release.sh
+#   cheryl-ota.manifest.sig  Ed25519 signature of the manifest
+#   rootfs.ext4.gz, ota-boot.tar
+# Only a manifest signed by the key built into the image is trusted; the
+# files it names are then checked against its SHA-256 sums.
+# ---------------------------------------------------------------------------
+
+PULL=$RUN/ota-pull
+PUBKEY=/etc/cheryl/ota_signing.pub
+
+pull_state() { # pull_state KEY=VALUE...
+	for kv in "$@"; do echo "$kv"; done | sed "s/=\(.*\)/='\1'/" > "$RUN/ota-pull.state.tmp"
+	mv -f "$RUN/ota-pull.state.tmp" "$RUN/ota-pull.state"
+}
+
+mf() { # mf KEY: value from the verified manifest
+	sed -n "s/^$1=\([A-Za-z0-9._+-]*\)\$/\1/p" "$PULL/cheryl-ota.manifest" | head -n 1
+}
+
+fetch() { # fetch NAME OUT
+	curl -fsSL --retry 2 --connect-timeout 20 --max-time 1800 -o "$2" "${OTA_PULL_URL%/}/$1"
+}
+
+do_pull_check() {
+	[ -f "$PUBKEY" ] || { pull_state OTA_ERROR="no signing key in this image" OTA_CHECKED="$(date +%s)"; odie "no signing key in this image"; }
+	rm -rf "$PULL"
+	mkdir -p "$PULL"
+	if ! fetch cheryl-ota.manifest "$PULL/cheryl-ota.manifest" ||
+	   ! fetch cheryl-ota.manifest.sig "$PULL/cheryl-ota.manifest.sig"; then
+		pull_state OTA_ERROR="couldn't download the release from $OTA_PULL_URL" OTA_CHECKED="$(date +%s)"
+		odie "download failed"
+	fi
+	if ! openssl pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin \
+		-in "$PULL/cheryl-ota.manifest" -sigfile "$PULL/cheryl-ota.manifest.sig" > /dev/null 2>&1; then
+		pull_state OTA_ERROR="release signature is not valid; ignored" OTA_CHECKED="$(date +%s)"
+		odie "bad signature on the release manifest"
+	fi
+	ver=$(mf VERSION)
+	epoch=$(mf BUILD_EPOCH)
+	mine=$(cat /etc/cheryl/build-epoch 2>/dev/null || echo 0)
+	if [ -n "$epoch" ] && [ "$epoch" -gt "$mine" ]; then
+		pull_state OTA_AVAILABLE=1 OTA_NEW_VERSION="$ver" OTA_CHECKED="$(date +%s)"
+		olog "update available: $ver"
+		echo "available $ver"
+		return 0
+	fi
+	pull_state OTA_AVAILABLE=0 OTA_NEW_VERSION="$ver" OTA_CHECKED="$(date +%s)"
+	echo "up to date ($ver)"
+	return 1
+}
+
+do_pull_install() {
+	do_pull_check > /dev/null || { [ "$1" = --force ] || odie "nothing newer to install"; }
+	ver=$(mf VERSION)
+	cur=$(current_slot)
+	tgt=$(other "$cur")
+	olog "installing $ver from $OTA_PULL_URL into slot $tgt"
+	pull_state OTA_AVAILABLE=1 OTA_NEW_VERSION="$ver" OTA_INSTALLING=1
+	# The system image streams straight onto the idle slot; write-root
+	# checks its SHA-256 afterwards
+	if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 3600 \
+		"${OTA_PULL_URL%/}/$(mf ROOTFS_FILE)" |
+		"$0" write-root "$(mf ROOTFS_SHA256)" "$(mf ROOTFS_SIZE)" "$ver"; then
+		pull_state OTA_ERROR="download or check of the system image failed" OTA_AVAILABLE=1 OTA_NEW_VERSION="$ver"
+		odie "system image failed"
+	fi
+	fetch "$(mf BOOT_FILE)" "$PULL/boot.tar" || odie "boot files download failed"
+	[ "$(sha256sum "$PULL/boot.tar" | cut -d' ' -f1)" = "$(mf BOOT_SHA256)" ] || odie "boot files checksum mismatch"
+	"$0" write-boot < "$PULL/boot.tar" || odie "boot files failed"
+	rm -rf "$PULL"
+	history "pulled $ver from $OTA_PULL_URL"
+	"$0" activate
+}
+
 cmd=$1
 [ $# -gt 0 ] && shift
 case "$cmd" in
@@ -316,6 +398,8 @@ case "$cmd" in
 	activate) do_activate "$@" ;;
 	mark-boot) do_mark_boot ;;
 	boot-check) do_boot_check ;;
+	pull-check) do_pull_check ;;
+	pull-install) do_pull_install "$@" ;;
 	*)
 		sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
 		exit 1

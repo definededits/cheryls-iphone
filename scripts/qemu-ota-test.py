@@ -15,6 +15,8 @@ the Pi:
 
 Needs your SSH key in the image (scripts/ota-setup-key.sh before building).
 """
+import functools
+import http.server
 import os
 import shutil
 import subprocess
@@ -35,6 +37,7 @@ SSH = ['ssh', '-p', str(SSH_PORT), '-o', 'StrictHostKeyChecking=no',
        '-o', 'ConnectTimeout=5', '-o', 'BatchMode=yes', 'root@127.0.0.1']
 
 results = []
+import threading  # noqa: E402
 
 
 def say(msg):
@@ -121,6 +124,62 @@ class Machine:
             self.fw.proc.kill()
 
 
+def make_release(dest, bump=0, tamper=False):
+    """Build a release dir from this build with scripts/ota-release.sh; bump
+    its BUILD_EPOCH (re-signed), or tamper with it after signing."""
+    subprocess.run([os.path.join(TOP, 'scripts', 'ota-release.sh'), '-O', O], check=True,
+                   capture_output=True)
+    shutil.rmtree(dest, ignore_errors=True)
+    shutil.copytree(os.path.join(O, 'ota-release'), dest)
+    mf = os.path.join(dest, 'cheryl-ota.manifest')
+    lines = open(mf).read().splitlines()
+    if bump:
+        lines = [f'BUILD_EPOCH={int(l.split("=")[1]) + bump}' if l.startswith('BUILD_EPOCH=') else
+                 (l + '-newer' if l.startswith('VERSION=') else l) for l in lines]
+        open(mf, 'w').write('\n'.join(lines) + '\n')
+        key = os.path.join(os.environ.get('CHERYL_OTA_KEYDIR', os.path.expanduser('~/.config/cheryl-ota')), 'signing.key')
+        subprocess.run(['openssl', 'pkeyutl', '-sign', '-inkey', key, '-rawin', '-in', mf,
+                        '-out', mf + '.sig'], check=True)
+    if tamper:
+        open(mf, 'a').write('# changed after signing\n')
+
+
+def serve(directory):
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+    handler.log_message = lambda *a: None
+    srv = http.server.ThreadingHTTPServer(('0.0.0.0', 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def pull_tests(m):
+    rel = os.path.join(LOGS, 'release')
+    srv = serve(rel)
+    port = srv.server_address[1]
+    # QEMU's user network reaches this host as 10.0.2.2
+    ssh(f'cheryl set OTA_PULL_URL http://10.0.2.2:{port}')
+
+    make_release(rel)
+    rc, out = ssh('cheryl-ota pull-check')
+    check('same build: "up to date"', rc != 0 and 'up to date' in out, out.strip())
+
+    make_release(rel, bump=3600, tamper=True)
+    rc, out = ssh('cheryl-ota pull-check 2>&1')
+    check('tampered release refused (bad signature)', rc != 0 and 'signature' in out, out.strip())
+
+    make_release(rel, bump=3600)
+    rc, out = ssh('cheryl-ota pull-check')
+    check('newer signed release found', rc == 0 and 'available' in out, out.strip())
+    before = status()
+    ssh('setsid cheryl-ota pull-install > /tmp/pull.log 2>&1 < /dev/null &')
+    target = 'a' if before['running'] == 'b' else 'b'
+    st = wait_status(lambda s: s.get('running') == target and s.get('state_RESULT') in ('ok', 'rolled-back'), 600)
+    check(f'release pulled, installed on slot {target} and committed',
+          st and st.get('state_RESULT') == 'ok' and st['committed'] == target and
+          st.get(f'version_{target}', '').endswith('-newer'), str(st))
+    srv.shutdown()
+
+
 def main():
     shutil.rmtree(LOGS, ignore_errors=True)
     os.makedirs(LOGS)
@@ -171,7 +230,10 @@ def main():
         check('reason says it never confirmed', st and 'never confirmed' in st.get('state_REASON', ''), str(st))
         say(f'  boots: {m.fw.boots[boots_before:]}')
 
-        say('== 4. Settings')
+        say('== 4. Pulling a signed release (OTA from anywhere)')
+        pull_tests(m)
+
+        say('== 5. Settings')
         rc, out = ssh('cheryl get SHAPE_DOWN_KBIT')
         check('settings survived every update and rollback', out.strip() == '12345', out.strip())
         rc, out = ssh('cheryl-ota status')

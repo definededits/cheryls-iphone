@@ -70,3 +70,5 @@ fi
 EXT_DIR="$(dirname "$0")/../.."
 VERSION="$(git -C "$EXT_DIR" describe --always --dirty 2>/dev/null || echo unknown)"
 echo "$VERSION" > "$TARGET/etc/cheryl/version"
+# OTA pulls only install releases built after this one
+date +%s > "$TARGET/etc/cheryl/build-epoch"

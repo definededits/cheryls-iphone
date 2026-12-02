@@ -204,6 +204,14 @@ do_activate() {
 	fi
 	boot_umount
 	olog "rebooting into slot $tgt ($mode)"
+	# If stopping services or the normal shutdown gets stuck, force the
+	# reboot after 60 s (seen once in QEMU right after a power cut)
+	if [ $direct = 0 ] && [ "$OTA_TRYBOOT" = firmware ]; then
+		force='/usr/sbin/cheryl-reboot "0 tryboot"'
+	else
+		force='reboot -f'
+	fi
+	setsid sh -c "sleep 60; sync; $force" < /dev/null > /dev/null 2>&1 &
 	/etc/init.d/S41cheryl stop > /dev/null 2>&1
 	sync
 	mount -o remount,ro /data 2>/dev/null

@@ -242,6 +242,11 @@ vpn_up() {
 	fi
 	rm -f "$RUN/wg0.setconf"
 	ip addr add "$addr" dev wg0
+	# Replies come back on wg0 from addresses the main table routes via the
+	# uplink; strict reverse-path filtering (the Pi kernel's default)
+	# would drop them. Loose mode still drops spoofed, unroutable sources.
+	echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter
+	echo 2 > /proc/sys/net/ipv4/conf/wg0/rp_filter
 	# Ship and hotel links often have a smaller MTU than a home line
 	ip link set wg0 mtu "${mtu:-1380}" up
 	# Only traffic from the router's Wi-Fi goes through the tunnel; the
@@ -251,7 +256,12 @@ vpn_up() {
 	ip rule add from "$(lan_prefix "$LAN_IP").0/24" lookup $VPN_TABLE pref 100
 	# dnsmasq asks the VPN's DNS server on behalf of the LAN: send that
 	# through the tunnel too, so lookups don't leak to the hotel
-	[ -n "$dns" ] && ip route replace "$dns/32" dev wg0
+	# (Never when the DNS server is the VPN server itself: its address must
+	# stay on the uplink, or the tunnel's own packets would loop into wg0.)
+	ep=$(wg show wg0 endpoints 2>/dev/null | awk '{ sub(/:[0-9]+$/, "", $2); print $2; exit }')
+	if [ -n "$dns" ] && [ "$dns" != "$ep" ]; then
+		ip route replace "$dns/32" dev wg0
+	fi
 	echo "VPN_UP='1' VPN_DNS='$dns' VPN_SINCE='$(now)'" > "$RUN/vpn.state"
 	/usr/sbin/cheryl firewall
 	/usr/sbin/cheryl dns

@@ -2,12 +2,14 @@
 # JSON API for the settings page. Runs under BusyBox httpd as root.
 #
 #   POST action=login (user, pass) | logout
-#   GET  ?action=status | scan | networks
-#   POST action=join | forget | portal-check | ap | shaping | mac |
-#        admin-password | restart | reboot | factory-reset |
-#        extras (toggles) | vpn-config | adblock-update | usage-reset |
-#        ota-check | ota-install
-#   GET  ?action=usage
+#   GET  ?action=status | scan | networks | usage
+#   POST action=join | forget | portal-check | mac        hotel/ship Wi-Fi
+#        action=ap                                         this router's Wi-Fi
+#        action=shaping                                    fair sharing
+#        action=extras | vpn-config | adblock-update |
+#               usage-reset | ota-check | ota-install      extras
+#        action=admin-password | restart | reboot |
+#               factory-reset                              system
 #
 # Everything but login needs the session cookie a login sets. It lasts a
 # year, so each device logs in once.
@@ -15,9 +17,21 @@
 # POSTs must use Content-Type application/x-cheryl (a type browsers won't
 # send cross-site without a CORS preflight we never allow), so a web page
 # a client visits can't change router settings behind your back.
+#
+# Layout of this file:
+#   1. Replies             how answers are sent back
+#   2. Request checks      Host header, content type, size
+#   3. Input helpers       reading and validating form fields
+#   4. Login               sign in / out, session cookie
+#   5. Reading (GET)       status, scan, saved networks, usage
+#   6. Changing (POST)     one branch per action, grouped like the page
 
 . /usr/lib/cheryl/common.sh
 load_settings
+
+# ---------------------------------------------------------------------------
+# 1. Replies
+# ---------------------------------------------------------------------------
 
 reply() { # reply STATUS JSON
 	printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1" "$2"
@@ -31,6 +45,10 @@ reply_cookie() { # reply_cookie STATUS JSON (with Set-Cookie)
 	exit 0
 }
 fail() { reply "${2:-400 Bad Request}" "{\"ok\":false,\"error\":$(json_str "$1")}"; }
+
+# ---------------------------------------------------------------------------
+# 2. Request checks
+# ---------------------------------------------------------------------------
 
 # Reject DNS-rebinding requests: Host must be the router itself.
 host=${HTTP_HOST%:*}
@@ -48,6 +66,10 @@ if [ "$REQUEST_METHOD" = POST ]; then
 	[ "${CONTENT_LENGTH:-0}" -le 8192 ] 2>/dev/null || fail "request too large"
 	BODY=$(head -c "${CONTENT_LENGTH:-0}")
 fi
+
+# ---------------------------------------------------------------------------
+# 3. Input helpers
+# ---------------------------------------------------------------------------
 
 # param NAME: URL-decoded value from the query string or POST body
 param() {
@@ -79,7 +101,10 @@ wifi_uplink() {
 
 action=$(param action)
 
-# --- Login ---------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 4. Login
+# ---------------------------------------------------------------------------
+
 session_token() {
 	printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed -n 's/^ *cw_session=\([0-9a-f]\{32\}\) *$/\1/p' | head -n 1
 }
@@ -117,6 +142,10 @@ if [ "$action" = logout ]; then
 	COOKIE_HDR="Set-Cookie: cw_session=; Max-Age=0; Path=/"
 	reply_cookie '200 OK' '{"ok":true}'
 fi
+
+# ---------------------------------------------------------------------------
+# 5. Reading (GET)
+# ---------------------------------------------------------------------------
 
 if [ "$REQUEST_METHOD" != POST ]; then
 	case "$action" in
@@ -173,7 +202,12 @@ if [ "$REQUEST_METHOD" != POST ]; then
 	esac
 fi
 
+# ---------------------------------------------------------------------------
+# 6. Changing (POST)
+# ---------------------------------------------------------------------------
+
 case "$action" in
+	# --- Hotel or ship Wi-Fi (the uplink) --------------------------------------
 	join)
 		wifi_uplink
 		ssid=$(param ssid)
@@ -222,6 +256,30 @@ case "$action" in
 		st=$(/usr/sbin/cheryl portal check)
 		ok "\"state\":$(json_str "$st")"
 		;;
+	mac)
+		mode=$(param mode)
+		case "$mode" in
+			hardware) mac='' ;;
+			random) mac=$(random_mac) ;;
+			client)
+				mac=$(awk -v ip="$REMOTE_ADDR" '$1 == ip { print $4 }' /proc/net/arp)
+				valid_mac "$mac" || fail "could not find this device's MAC address"
+				;;
+			custom)
+				mac=$(param mac | tr 'A-F-' 'a-f:')
+				valid_mac "$mac" || fail "not a valid unicast MAC address"
+				;;
+			*) fail "unknown mode" ;;
+		esac
+		if [ -n "$mac" ]; then
+			setting_set UPLINK_MAC "$mac"
+		else
+			setting_unset UPLINK_MAC
+		fi
+		bg /usr/sbin/cheryl uplink restart
+		ok "\"mac\":$(json_str "${mac:-$(iface_perm_mac "$UP_IF")}")"
+		;;
+	# --- This router's Wi-Fi ---------------------------------------------------
 	ap)
 		ssid=$(param ssid)
 		psk=$(param psk)
@@ -239,6 +297,7 @@ case "$action" in
 		bg /usr/sbin/cheryl ap restart
 		ok
 		;;
+	# --- Fair sharing ----------------------------------------------------------
 	shaping)
 		mode=$(param mode)
 		ttl=$(param fix_ttl)
@@ -270,6 +329,7 @@ case "$action" in
 		/usr/sbin/cheryl firewall
 		ok
 		;;
+	# --- Extras ----------------------------------------------------------------
 	extras)
 		# Any of: adblock, usage, autoreconnect, vpn = 0|1; ota_pull = off|check|auto
 		changed=''
@@ -335,6 +395,7 @@ case "$action" in
 		bg /usr/sbin/cheryl-ota pull-install
 		ok
 		;;
+	# --- Admin and system ------------------------------------------------------
 	admin-password)
 		new=$(param new)
 		[ ${#new} -ge 8 ] && [ ${#new} -le 64 ] && is_text "$new" || fail "password must be 8 to 64 characters"
@@ -345,29 +406,6 @@ case "$action" in
 		sync
 		log "web: admin password changed"
 		ok
-		;;
-	mac)
-		mode=$(param mode)
-		case "$mode" in
-			hardware) mac='' ;;
-			random) mac=$(random_mac) ;;
-			client)
-				mac=$(awk -v ip="$REMOTE_ADDR" '$1 == ip { print $4 }' /proc/net/arp)
-				valid_mac "$mac" || fail "could not find this device's MAC address"
-				;;
-			custom)
-				mac=$(param mac | tr 'A-F-' 'a-f:')
-				valid_mac "$mac" || fail "not a valid unicast MAC address"
-				;;
-			*) fail "unknown mode" ;;
-		esac
-		if [ -n "$mac" ]; then
-			setting_set UPLINK_MAC "$mac"
-		else
-			setting_unset UPLINK_MAC
-		fi
-		bg /usr/sbin/cheryl uplink restart
-		ok "\"mac\":$(json_str "${mac:-$(iface_perm_mac "$UP_IF")}")"
 		;;
 	restart)
 		bg /usr/sbin/cheryl restart
@@ -382,6 +420,7 @@ case "$action" in
 		bg /usr/sbin/cheryl factory-reset
 		ok
 		;;
+	# --- Anything else ---------------------------------------------------------
 	*)
 		fail "unknown action"
 		;;

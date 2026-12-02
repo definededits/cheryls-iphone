@@ -2,7 +2,7 @@
 # Push the current build to a running router over SSH and switch to it.
 # See docs/ota.md.
 #
-#   scripts/ota-push.sh [options] HOST
+#   scripts/ota/push.sh [options] HOST
 #
 #   -O DIR        build directory (default: output, or $O)
 #   -p PORT       SSH port (default 22; QEMU uses 2222)
@@ -14,12 +14,12 @@
 #   --test-hang   make the trial boot never confirm (tests rollback)
 #   --no-wait     don't wait for the result after rebooting
 #
-# The router must accept your SSH key (scripts/ota-setup-key.sh) and be
+# The router must accept your SSH key (scripts/ota/setup-key.sh) and be
 # reachable: over its own Wi-Fi, or from the uplink side in debug mode
 # (a cheryl-debug file on the boot partition).
 set -eu
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 O=${O:-$TOP/output}
 PORT=22
 ACTIVATE=1

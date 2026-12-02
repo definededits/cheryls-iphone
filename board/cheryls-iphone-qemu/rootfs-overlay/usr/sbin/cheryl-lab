@@ -127,7 +127,7 @@ home_start() {
 		}
 	}
 	EOT
-	# What you'd paste into the page (scripts/vpn-server-setup.sh prints the same shape)
+	# What you'd paste into the page (scripts/vpn/server-setup.sh prints the same shape)
 	cat > $R/wg-client.conf <<-EOT
 	[Interface]
 	PrivateKey = $(cat $R/wg-router.key)

@@ -22,7 +22,7 @@ in `config.txt` is the committed one.
 
 An update:
 
-1. `scripts/ota-push.sh HOST` asks the router which slot isn't running.
+1. `scripts/ota/push.sh HOST` asks the router which slot isn't running.
 2. It streams the new `rootfs.ext4` (gzip) over SSH into that slot's
    partition, and the router checks its SHA-256.
 3. It sends the kernel files; the router puts them in `a/` or `b/` and writes
@@ -48,7 +48,7 @@ The old slot then records why the update was rolled back
 Once, before building: let brian-server's key into the image.
 
 ```sh
-scripts/ota-setup-key.sh       # copies ~/.ssh/id_*.pub to board/cheryls-iphone/ota/
+scripts/ota/setup-key.sh       # copies ~/.ssh/id_*.pub to board/cheryls-iphone/ota/
 make                           # BR2_PACKAGE_CHERYL_OTA=y is on in the defconfig
 ```
 
@@ -56,7 +56,7 @@ Flash `output/images/sdcard.img` once (the A/B layout is new). After that:
 
 ```sh
 make                            # build your change
-scripts/ota-push.sh 192.168.0.119   # the Pi's address
+scripts/ota/push.sh 192.168.0.119   # the Pi's address
 ```
 
 It prints the slot it wrote, reboots the Pi, and waits for `UPDATED` or
@@ -81,7 +81,7 @@ the old slot, and `cheryl-ota status` says
 `firmware didn't boot slot b; it may not support tryboot`. Then use:
 
 ```sh
-scripts/ota-push.sh --direct 192.168.0.119
+scripts/ota/push.sh --direct 192.168.0.119
 ```
 
 `--direct` switches `config.txt` before rebooting. A failed health check
@@ -92,7 +92,7 @@ it works.
 ## Pulling updates from GitHub
 
 Besides pushing from brian-server, the router can pull signed releases over
-HTTPS from anywhere (Extras, "Updates from GitHub"). `scripts/ota-release.sh`
+HTTPS from anywhere (Extras, "Updates from GitHub"). `scripts/ota/release.sh`
 packages and signs a build; `cheryl-ota pull-check` / `pull-install` verify
 the Ed25519-signed manifest against the key built into the image, then
 install through the same tryboot path. See docs/extras.md.
@@ -115,15 +115,15 @@ second slot, no `cheryl-ota`, no reboot helper and no watchdog daemon.
 | `package/cheryl-ota/src/S03ota` | router, boot | Starts the watchdog, notes a trial boot started, installs the build host's key |
 | `package/cheryl-ota/src/S98ota` | router, boot | Runs `boot-check` in the background |
 | `package/cheryl-ota/src/ota.conf` | router | Partition names and how to request tryboot |
-| `board/cheryls-iphone/post-image.sh`, `genimage-ota.cfg`, `cmdline-ota.txt.in` | build | The A/B card layout and per-slot boot folders; `images/ota-boot/` for updates |
-| `scripts/ota-push.sh` | build host | Pushes a build and waits for the result |
-| `scripts/ota-setup-key.sh` | build host | Adds your SSH key to the image |
-| `scripts/qemu-fw.py` | build host | Plays the Pi firmware in QEMU: reads `config.txt` / `tryboot.txt` from the disk's FAT partition, boots that slot's kernel |
-| `scripts/qemu-ota-test.py` (`make qemu-ota-test`) | build host | Good update, failing update, hanging update with a power cut, settings kept |
+| `board/cheryls-iphone/post-image.sh`, `image/genimage-ota.cfg`, `boot/cmdline-ota.txt.in` | build | The A/B card layout and per-slot boot folders; `images/ota-boot/` for updates |
+| `scripts/ota/push.sh` | build host | Pushes a build and waits for the result |
+| `scripts/ota/setup-key.sh` | build host | Adds your SSH key to the image |
+| `scripts/qemu/pi-firmware.py` | build host | Plays the Pi firmware in QEMU: reads `config.txt` / `tryboot.txt` from the disk's FAT partition, boots that slot's kernel |
+| `scripts/qemu/ota-test.py` (`make qemu-ota-test`) | build host | Good update, failing update, hanging update with a power cut, settings kept |
 
 In QEMU there's no firmware or mailbox to carry the tryboot flag, so the
 router leaves a `TRYBOOT` file on the boot partition instead
-(`OTA_TRYBOOT=flagfile` in the QEMU `ota.conf`), and `qemu-fw.py` deletes it
+(`OTA_TRYBOOT=flagfile` in the QEMU `ota.conf`), and `pi-firmware.py` deletes it
 when it uses it.
 
 ## Why not RAUC, SWUpdate or Mender

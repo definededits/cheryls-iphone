@@ -1,4 +1,13 @@
 <!doctype html>
+<!--
+  The router's settings page (http://cruise-wifi.com). One self-contained
+  file: styles, page sections, then the script. Everything it shows or
+  changes goes through the JSON API in cgi-bin/api.
+
+  Page sections (in order): Sign in, status banner, Hotel or ship Wi-Fi,
+  Uplink MAC address, Connected devices, Extras, Fair sharing, This
+  router's Wi-Fi, Admin password, System.
+-->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -132,7 +141,7 @@ input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px sol
   <p class="hint" id="vpninfo"></p>
   <details id="vpncfg">
     <summary>VPN configuration</summary>
-    <p class="hint">Paste the [Interface]/[Peer] block printed by scripts/vpn-server-setup.sh on your home server.</p>
+    <p class="hint">Paste the [Interface]/[Peer] block printed by scripts/vpn/server-setup.sh on your home server.</p>
     <textarea id="vpnconf" rows="9" style="width:100%;font:13px monospace;border-radius:10px;padding:8px;background:var(--bg);color:var(--text);border:1px solid var(--line)"></textarea>
     <div class="actions"><button id="vpnsave">Save configuration</button></div>
   </details>
@@ -208,6 +217,9 @@ input, select { width: 100%; padding: 10px; border-radius: 10px; border: 1px sol
 <div id="toast"></div>
 
 <script>
+// ------------------------------------------------------------------------
+// Helpers: talking to the API, small UI bits
+// ------------------------------------------------------------------------
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let last = null;
@@ -237,6 +249,9 @@ async function post(action, fields = {}) {
   return j;
 }
 
+// ------------------------------------------------------------------------
+// Drawing the status (called every 5 s with `cheryl status` JSON)
+// ------------------------------------------------------------------------
 function row(k, v) { return `<div class="row"><span>${esc(k)}</span><span>${esc(v || '–')}</span></div>`; }
 
 function bars(sig) {
@@ -333,6 +348,9 @@ function renderExtras(x) {
   $('otainstall').style.display = x.ota_available === '1' ? 'inline-block' : 'none';
 }
 
+// ------------------------------------------------------------------------
+// Loading data from the router
+// ------------------------------------------------------------------------
 async function refresh() {
   try { render(await get('status')); } catch (e) { /* router restarting */ }
 }
@@ -359,6 +377,9 @@ async function join(ssid, security, psk) {
   } catch (e) { toast(e.message); }
 }
 
+// ------------------------------------------------------------------------
+// Hotel or ship Wi-Fi: scan, join, forget, portal, MAC
+// ------------------------------------------------------------------------
 $('scan').onclick = async () => {
   $('scan').disabled = true; $('scan').textContent = 'Searching…';
   try {
@@ -394,6 +415,9 @@ $('macsave').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
+// ------------------------------------------------------------------------
+// Fair sharing
+// ------------------------------------------------------------------------
 function showMode() {
   const auto = $('smode').value === 'auto';
   $('s-auto').style.display = auto ? 'block' : 'none'; $('s-fixed').style.display = auto ? 'none' : 'block';
@@ -411,6 +435,9 @@ $('shapesave').onclick = async () => {
 };
 
 ['ap-ssid', 'ap-psk', 'ap-band', 'ap-country'].forEach(id => $(id).oninput = () => $('ap-ssid').dataset.touched = 1);
+// ------------------------------------------------------------------------
+// This router's Wi-Fi
+// ------------------------------------------------------------------------
 $('apsave').onclick = async () => {
   try {
     await post('ap', {ssid: $('ap-ssid').value, psk: $('ap-psk').value, band: $('ap-band').value,
@@ -419,6 +446,9 @@ $('apsave').onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
+// ------------------------------------------------------------------------
+// System: restart, reboot, factory reset
+// ------------------------------------------------------------------------
 $('restart').onclick = async () => { await post('restart').catch(e => toast(e.message)); toast('Restarting network…'); };
 $('reboot').onclick = async () => { if (confirm('Reboot the router?')) { await post('reboot').catch(() => {}); toast('Rebooting…'); } };
 $('reset').onclick = async () => {
@@ -427,6 +457,9 @@ $('reset').onclick = async () => {
   toast('Resetting. Reconnect to "Cheryl\'s iPhone" in a minute.');
 };
 
+// ------------------------------------------------------------------------
+// Extras: toggles, blocklist, data usage, VPN, updates
+// ------------------------------------------------------------------------
 ['adblock', 'usage', 'autoreconnect', 'vpn'].forEach(k => $('x-' + k).onchange = async () => {
   $('x-adblock').dataset.busy = 1;
   try { await post('extras', {[k]: $('x-' + k).checked ? '1' : '0'}); toast('Saved'); }
@@ -454,6 +487,9 @@ $('otainstall').onclick = async () => {
   try { await post('ota-install'); toast('Installing… the router will reboot.'); } catch (e) { toast(e.message); }
 };
 
+// ------------------------------------------------------------------------
+// Sign in, admin password, sign out
+// ------------------------------------------------------------------------
 $('loginform').onsubmit = async (ev) => {
   ev.preventDefault();
   try {
@@ -468,6 +504,9 @@ $('pwsave').onclick = async () => {
 };
 $('logout').onclick = async () => { await post('logout').catch(() => {}); location.reload(); };
 
+// ------------------------------------------------------------------------
+// Start
+// ------------------------------------------------------------------------
 // Poll every 5 s, but never start a new request before the last one ends
 (async function poll() { await refresh(); setTimeout(poll, 5000); })();
 loadSaved();

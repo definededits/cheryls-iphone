@@ -1,9 +1,22 @@
 #!/bin/sh
-# Post-build fixups for Cheryl's iPhone. Runs after Buildroot's own
-# board/raspberrypi3/post-build.sh. $1 is the target directory.
+# Buildroot post-build hook: final touches to the root filesystem before it
+# is packed into rootfs.ext4. Runs after Buildroot's own
+# board/raspberrypi3/post-build.sh (Pi build only). $1 is the target dir.
+#
+# The QEMU build runs this same script, so both images get the same fixups.
+#
+#   1. USB Wi-Fi adapters    mdev rule for the MT7612U mode switch
+#   2. Read-only root        point writable paths at /data and /run
+#   3. Services              drop init scripts the router replaces
+#   4. Passwords             default admin hash, your local.conf
+#   5. Version stamp         shown on the web page, used by OTA pulls
 set -eu
 
 TARGET="$1"
+
+# ---------------------------------------------------------------------------
+# 1. USB Wi-Fi adapters
+# ---------------------------------------------------------------------------
 
 # Hot-plugged MT7612U adapters start in CD-ROM mode (0e8d:2870).
 # mdev runs the switch script when one appears. Buildroot installs its
@@ -23,7 +36,10 @@ for fw in mt7662.bin mt7662_rom_patch.bin; do
 	fi
 done
 
-# --- Read-only root filesystem ---------------------------------------------
+# ---------------------------------------------------------------------------
+# 2. Read-only root filesystem
+# ---------------------------------------------------------------------------
+
 # Settings partition mount point (see /etc/init.d/S00data)
 mkdir -p "$TARGET/data"
 
@@ -42,6 +58,10 @@ mkdir -p "$TARGET/etc/default"
 ln -sfn /run/cheryl/dropbear.default "$TARGET/etc/default/dropbear"
 ln -sfn /run/cheryl/syslogd.default "$TARGET/etc/default/syslogd"
 
+# ---------------------------------------------------------------------------
+# 3. Services the router runs itself
+# ---------------------------------------------------------------------------
+
 # The router starts dnsmasq itself with a generated config (S41cheryl)
 rm -f "$TARGET/etc/init.d/S80dnsmasq"
 
@@ -49,6 +69,10 @@ rm -f "$TARGET/etc/init.d/S80dnsmasq"
 if [ -f "$TARGET/etc/network/interfaces" ]; then
 	printf 'auto lo\niface lo inet loopback\n' > "$TARGET/etc/network/interfaces"
 fi
+
+# ---------------------------------------------------------------------------
+# 4. Passwords
+# ---------------------------------------------------------------------------
 
 # Admin password: the repo default, then your own from local.conf (not in
 # git). Only hashes go into the image.
@@ -65,6 +89,10 @@ if [ -f "$LOCAL_CONF" ]; then
 	} > "$TARGET/etc/cheryl/local.conf"
 	chmod 600 "$TARGET/etc/cheryl/local.conf"
 fi
+
+# ---------------------------------------------------------------------------
+# 5. Version stamp
+# ---------------------------------------------------------------------------
 
 # Version shown on the web page
 EXT_DIR="$(dirname "$0")/../.."

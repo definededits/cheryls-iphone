@@ -3,7 +3,7 @@
 # image (board/cheryls-iphone/ota/authorized_keys, not tracked in git).
 # Rebuild and flash once afterwards; later builds keep the key.
 set -e
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 DEST=$TOP/board/cheryls-iphone/ota/authorized_keys
 KEY=${1:-}
 if [ -z "$KEY" ]; then

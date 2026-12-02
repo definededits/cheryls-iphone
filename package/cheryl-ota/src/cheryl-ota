@@ -1,7 +1,7 @@
 #!/bin/sh
 # cheryl-ota: A/B over-the-air updates. See docs/ota.md.
 #
-# Run on the router. scripts/ota-push.sh on the build host drives the
+# Run on the router. scripts/ota/push.sh on the build host drives the
 # update steps over SSH; boot-check runs at every boot from S98ota.
 #
 #   cheryl-ota status                 slots, versions and the last result
@@ -336,7 +336,7 @@ do_boot_check() {
 #
 # A release is four files next to each other at OTA_PULL_URL:
 #   cheryl-ota.manifest      KEY=value lines (VERSION, BUILD_EPOCH, ROOTFS_*,
-#                            BOOT_*), see scripts/ota-release.sh
+#                            BOOT_*), see scripts/ota/release.sh
 #   cheryl-ota.manifest.sig  Ed25519 signature of the manifest
 #   rootfs.ext4.gz, ota-boot.tar
 # Only a manifest signed by the key built into the image is trusted; the

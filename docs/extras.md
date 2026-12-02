@@ -19,7 +19,7 @@ wait. `cheryl-extras` runs the ones that are on, in the background.
 On brian-server (needs sudo once), with your public IP or a dynamic DNS name:
 
 ```sh
-sudo scripts/vpn-server-setup.sh myhome.example.net
+sudo scripts/vpn/server-setup.sh myhome.example.net
 ```
 
 Forward UDP 51820 on your home router to brian-server. Paste the block the
@@ -30,7 +30,7 @@ switch **VPN home** on.
 
 ```sh
 make                          # the build to publish
-scripts/ota-release.sh        # signs it; first run creates the key
+scripts/ota/release.sh        # signs it; first run creates the key
 gh release create v2026.12.02 output/ota-release/*
 ```
 

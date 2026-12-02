@@ -9,7 +9,7 @@
 # a copy at $O/images/disk-run.img so the pristine image stays clean),
 # APPEND (extra kernel arguments), NOGRAPHIC_ARGS.
 set -e
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 O=${O:-$TOP/output-qemu}
 IMG=$O/images
 QEMU=$O/host/bin/qemu-system-arm
@@ -25,7 +25,7 @@ SSH_PORT=${SSH_PORT:-2222}
 if [ -f "$IMG/ota-layout" ]; then
 	once=''
 	case "${QEMU_EXTRA:-}" in *-no-reboot*) once=--once ;; esac
-	exec python3 "$TOP/scripts/qemu-fw.py" --disk "$DISK" --host-bin "$O/host/bin" \
+	exec python3 "$TOP/scripts/qemu/pi-firmware.py" --disk "$DISK" --host-bin "$O/host/bin" \
 		--append "${APPEND:-}" --web-port "$WEB_PORT" --ssh-port "$SSH_PORT" $once
 fi
 

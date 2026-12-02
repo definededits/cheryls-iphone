@@ -13,7 +13,7 @@ This script does the same against the QEMU disk image before every boot:
   * starts QEMU with them, and boots again whenever the guest reboots.
 
 It stops when the guest powers off (or after one boot with --once).
-Used by scripts/qemu-run.sh and scripts/qemu-ota-test.py.
+Used by scripts/qemu/run.sh and scripts/qemu/ota-test.py.
 """
 import argparse
 import json

@@ -112,7 +112,7 @@ from GitHub releases: each a switch on the page, off by default. See
 ## OTA updates
 
 With `BR2_PACKAGE_CHERYL_OTA` (on by default for now), the card has two
-system slots, and `scripts/ota-push.sh <pi-ip>` pushes a new build over
+system slots, and `scripts/ota/push.sh <pi-ip>` pushes a new build over
 SSH. The Pi tries it once and rolls back if it fails its health check or
 hangs. See [docs/ota.md](docs/ota.md); `make qemu-ota-test` tests it.
 
@@ -124,24 +124,50 @@ the adapters arrive.
 ## Layout
 
 ```
-buildroot/                      Buildroot 2025.02.20 (submodule)
-external.desc, external.mk,     BR2_EXTERNAL glue
+Makefile                        make / make qemu / make qemu-test ...
+external.desc, external.mk,     BR2_EXTERNAL glue (registers package/)
 Config.in
-configs/cheryls_iphone_defconfig  derived from raspberrypi3_defconfig
-board/cheryls-iphone/
-  config.txt, cmdline.txt       Pi boot files
-  linux.fragment                kernel options (mt76x2u, nftables, CAKE)
-  busybox.fragment              httpd, timeout, ntpd, nc
-  genimage.cfg.in, post-image.sh, mkdata.sh
-                                SD card layout: boot, root (ro), data
-  post-build.sh                 target fixups (mdev rule, read-only root)
-  rootfs-overlay/               the router: /usr/sbin/cheryl, init scripts,
-                                web page, defaults in /etc/cheryl
-board/cheryls-iphone-qemu/      QEMU kernel fragment, disk layout, test lab
-configs/cheryls_iphone_qemu_defconfig
-scripts/qemu-run.sh, qemu-test.sh
-docs/                           Pi and hardware test checklists
-package/                        custom packages (none yet)
+buildroot/                      Buildroot 2025.02.20 (submodule, never edited)
+configs/
+  cheryls_iphone_defconfig      the Pi build
+  cheryls_iphone_qemu_defconfig the QEMU test build
+
+board/cheryls-iphone/           everything that makes the Pi image
+  post-build.sh                 fixups to the root filesystem (read-only root, passwords)
+  post-image.sh                 assembles sdcard.img
+  boot/                         Pi firmware config.txt and kernel command lines
+  image/                        SD card partition layouts, empty settings partition
+  fragments/                    kernel and BusyBox options on top of the defaults
+  rootfs-overlay/               the router itself (copied onto the image as-is)
+    etc/init.d/                   boot order: S00data, S12mt7612u, S41cheryl, S45cheryl-web
+    etc/cheryl/defaults.conf      every setting and its default
+    usr/sbin/cheryl               router control: start/stop, status, settings
+    usr/sbin/cheryl-extras        the optional extras' background loop
+    usr/sbin/cheryl-autorate      automatic fair sharing
+    usr/sbin/cheryl-hwcheck       hardware check
+    usr/lib/cheryl/common.sh      paths, settings and helpers every script uses
+    usr/lib/cheryl/router/        one file per part: roles, lan, ap, uplink,
+                                  firewall, shaping, portal, status
+    usr/lib/cheryl/extras/        one file per extra: adblock, usage,
+                                  autoreconnect, vpn, ota-pull
+    usr/lib/cheryl/hooks/         called by udhcpc and wpa_cli on network events
+    usr/share/cheryl/www/         the web page and its JSON API (cgi-bin/api)
+  local.conf.example            copy to local.conf (git-ignored) for your passwords
+  ota/                          your OTA keys (git-ignored)
+
+board/cheryls-iphone-qemu/      the QEMU build: same router, plus a virtual lab
+  post-image.sh, boot/, image/, fragments/
+  rootfs-overlay/               lab (cheryl-lab), self-test (cheryl-selftest)
+
+package/cheryl-ota/             A/B over-the-air updates (on-device side)
+patches/busybox/                one small httpd fix
+
+scripts/
+  qemu/                         run.sh, test.sh, ota-test.py, pi-firmware.py
+  ota/                          push.sh, release.sh, setup-key.sh
+  vpn/                          server-setup.sh (WireGuard on your home server)
+
+docs/                           OTA, extras, QEMU lab and hardware checklists
 ```
 
 ## Updating Buildroot

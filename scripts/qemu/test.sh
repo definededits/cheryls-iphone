@@ -3,7 +3,7 @@
 # times (see board/cheryls-iphone-qemu/rootfs-overlay/usr/sbin/cheryl-selftest)
 # and fail if any check fails. Logs go to $O/selftest/.
 set -u
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 O=${O:-$TOP/output-qemu}
 LOGS=$O/selftest
 mkdir -p "$LOGS"
@@ -15,7 +15,7 @@ for stage in 1 2 3; do
 	echo "=== Stage $stage"
 	DISK=$DISK APPEND="cheryl.selftest=$stage" QEMU_EXTRA="-no-reboot" \
 		WEB_PORT=$((18080 + stage)) SSH_PORT=$((12220 + stage)) \
-		timeout 900 "$TOP/scripts/qemu-run.sh" < /dev/null > "$LOGS/stage$stage.log" 2>&1
+		timeout 900 "$TOP/scripts/qemu/run.sh" < /dev/null > "$LOGS/stage$stage.log" 2>&1
 	grep -a -E '^(PASS|FAIL|INFO|== )' "$LOGS/stage$stage.log" | tr -d '\r'
 	res=$(grep -a "SELFTEST STAGE $stage RESULT" "$LOGS/stage$stage.log" | tr -d '\r' | tail -n 1)
 	if [ -z "$res" ]; then

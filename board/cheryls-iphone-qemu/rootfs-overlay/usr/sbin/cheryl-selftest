@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end self-test for the QEMU image. scripts/qemu-test.sh boots the
+# End-to-end self-test for the QEMU image. scripts/qemu/test.sh boots the
 # image three times on the same disk:
 #
 #   stage 1  fresh image: AP, phone, portal, login, MAC clone, CAKE,

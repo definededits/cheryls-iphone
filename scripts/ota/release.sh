@@ -2,7 +2,7 @@
 # Package the current build as a signed release for "OTA from anywhere".
 # See docs/ota.md.
 #
-#   scripts/ota-release.sh [-O output]
+#   scripts/ota/release.sh [-O output]
 #
 # Writes $O/ota-release/: rootfs.ext4.gz, ota-boot.tar, cheryl-ota.manifest
 # and cheryl-ota.manifest.sig. Upload all four to a GitHub release, e.g.
@@ -15,7 +15,7 @@
 # the image needs to trust releases: build and flash (or push) once after
 # creating it. Keep the private key safe; anyone with it can update routers.
 set -eu
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 O=${O:-$TOP/output}
 [ "${1:-}" = -O ] && O=$2
 IMG=$O/images

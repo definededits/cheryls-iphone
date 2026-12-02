@@ -7,7 +7,7 @@
 #
 #   make qemu          build into output-qemu/
 #   make qemu-run      boot it (web page on http://localhost:8088)
-#   make qemu-test     boot it twice and run the self-test
+#   make qemu-test     boot it three times and run the self-test
 
 # --- Target (matches the Pi build so binaries behave the same) ---
 BR2_arm=y
@@ -33,13 +33,13 @@ BR2_LINUX_KERNEL=y
 BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
 BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="$(call github,raspberrypi,linux,576cc10e1ed50a9eacffc7a05c796051d7343ea4)/linux-576cc10e1ed50a9eacffc7a05c796051d7343ea4.tar.gz"
 BR2_LINUX_KERNEL_DEFCONFIG="vexpress"
-BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/linux.fragment $(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone-qemu/linux.fragment"
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/fragments/linux.fragment $(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone-qemu/fragments/linux.fragment"
 BR2_LINUX_KERNEL_ZIMAGE=y
 BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
 
 # --- Base packages ---
 BR2_PACKAGE_BUSYBOX_SHOW_OTHERS=y
-BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/busybox.fragment"
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_CHERYLS_IPHONE_PATH)/board/cheryls-iphone/fragments/busybox.fragment"
 BR2_PACKAGE_XZ=y
 BR2_PACKAGE_KMOD=y
 BR2_PACKAGE_KMOD_TOOLS=y

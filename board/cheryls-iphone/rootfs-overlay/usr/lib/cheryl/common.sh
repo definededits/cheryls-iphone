@@ -1,5 +1,23 @@
 # Shared helpers for Cheryl's iPhone. Sourced, not executed.
 # shellcheck shell=sh
+#
+# Every router script starts with `. /usr/lib/cheryl/common.sh` and
+# `load_settings`. This file holds:
+#
+#   Paths             where settings, state and control sockets live
+#   Logging           log, die
+#   Settings          load_settings, setting_set, setting_unset, pass_hash
+#   JSON output       json_str
+#   Interfaces        iface_*, wifi_external, wifi_onboard, phy_*
+#   Addresses         ip2int, nets_overlap, lan_prefix, valid_mac, random_mac
+#   Processes         pid_alive, kill_pidfile
+#
+# Where state lives:
+#   /etc/cheryl/      read-only defaults baked into the image
+#   /data/cheryl/     your settings and saved networks (survive reboots)
+#   /run/cheryl/      live state, rebuilt every boot (roles, leases, *.state)
+
+# --- Paths -----------------------------------------------------------------
 
 DATA_DIR=/data
 CONF_DIR=$DATA_DIR/cheryl
@@ -23,6 +41,8 @@ umask 022
 
 mkdir -p "$RUN"
 
+# --- Logging ---------------------------------------------------------------
+
 log() {
 	logger -t cheryl -- "$*"
 }
@@ -33,6 +53,11 @@ die() {
 	exit 1
 }
 
+# --- Settings --------------------------------------------------------------
+
+# Load settings in layers, each overriding the one before:
+#   defaults.conf -> platform.conf (QEMU) -> local.conf (yours, built in)
+#   -> /data/cheryl/settings.conf (changed on the page) -> live roles and LAN
 load_settings() {
 	. "$DEFAULTS"
 	[ -f "$PLATFORM" ] && . "$PLATFORM"
@@ -185,6 +210,8 @@ random_mac() {
 		printf "%02x:%s:%s:%s:%s:%s\n", b, $2, $3, $4, $5, $6
 	}'
 }
+
+# --- Processes -------------------------------------------------------------
 
 pid_alive() {
 	[ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null

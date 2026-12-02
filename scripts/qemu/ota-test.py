@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end OTA test in QEMU (make qemu-ota-test).
 
-Boots a fresh copy of the A/B image under scripts/qemu-fw.py and pushes
-updates to it with scripts/ota-push.sh, over SSH, exactly as you would to
+Boots a fresh copy of the A/B image under scripts/qemu/pi-firmware.py and pushes
+updates to it with scripts/ota/push.sh, over SSH, exactly as you would to
 the Pi:
 
   1. a good update: slot B boots once (tryboot), passes its health check
@@ -13,7 +13,7 @@ the Pi:
      cut the power, and the router comes back on B
   4. settings on /data survive all of it
 
-Needs your SSH key in the image (scripts/ota-setup-key.sh before building).
+Needs your SSH key in the image (scripts/ota/setup-key.sh before building).
 """
 import functools
 import http.server
@@ -24,10 +24,10 @@ import sys
 import threading
 import time
 
-TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(TOP, 'scripts'))
+TOP = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(TOP, 'scripts', 'qemu'))
 from importlib.machinery import SourceFileLoader  # noqa: E402
-fwmod = SourceFileLoader('qemu_fw', os.path.join(TOP, 'scripts', 'qemu-fw.py')).load_module()
+fwmod = SourceFileLoader('qemu_fw', os.path.join(TOP, 'scripts', 'qemu', 'pi-firmware.py')).load_module()
 
 O = os.environ.get('O', os.path.join(TOP, 'output-qemu'))
 LOGS = os.path.join(O, 'ota-test')
@@ -90,7 +90,7 @@ def wait_status(pred, limit=300):
 
 def push(*args):
     env = dict(os.environ, O=O, OTA_SSH_OPTS=' '.join(SSH[3:-1]))
-    r = subprocess.run([os.path.join(TOP, 'scripts', 'ota-push.sh'), '-p', str(SSH_PORT),
+    r = subprocess.run([os.path.join(TOP, 'scripts', 'ota', 'push.sh'), '-p', str(SSH_PORT),
                         '--no-wait', *args, '127.0.0.1'],
                        capture_output=True, text=True, env=env, timeout=900)
     with open(os.path.join(LOGS, 'push.log'), 'a') as f:
@@ -125,9 +125,9 @@ class Machine:
 
 
 def make_release(dest, bump=0, tamper=False):
-    """Build a release dir from this build with scripts/ota-release.sh; bump
+    """Build a release dir from this build with scripts/ota/release.sh; bump
     its BUILD_EPOCH (re-signed), or tamper with it after signing."""
-    subprocess.run([os.path.join(TOP, 'scripts', 'ota-release.sh'), '-O', O], check=True,
+    subprocess.run([os.path.join(TOP, 'scripts', 'ota', 'release.sh'), '-O', O], check=True,
                    capture_output=True)
     shutil.rmtree(dest, ignore_errors=True)
     shutil.copytree(os.path.join(O, 'ota-release'), dest)

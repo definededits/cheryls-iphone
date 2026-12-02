@@ -1,0 +1,49 @@
+#!/bin/sh
+# udhcpc hook for the uplink (hotel / ship network).
+# udhcpc passes: $1 = deconfig|bound|renew|leasefail|nak, plus $interface,
+# $ip, $mask, $router, $dns in the environment.
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+case "$1" in
+	deconfig)
+		ip addr flush dev "$interface"
+		ip link set "$interface" up
+		: > "$RUN/resolv.upstream"
+		rm -f "$RUN/uplink.state"
+		/usr/sbin/cheryl portal kick
+		;;
+	bound|renew)
+		old=$(sed -n "s/^UP_ADDR='\(.*\)'/\1/p" "$RUN/uplink.state" 2>/dev/null)
+		if [ "$old" != "$ip/$mask" ]; then
+			ip addr flush dev "$interface"
+			ip addr add "$ip/$mask" dev "$interface"
+		fi
+		gw=''
+		for r in $router; do
+			gw=$r
+			break
+		done
+		[ -n "$gw" ] && ip route replace default via "$gw" dev "$interface"
+		{
+			for d in $dns; do echo "nameserver $d"; done
+		} > "$RUN/resolv.upstream.tmp"
+		mv -f "$RUN/resolv.upstream.tmp" "$RUN/resolv.upstream"
+		{
+			echo "UP_ADDR='$ip/$mask'"
+			echo "UP_GW='$gw'"
+			echo "UP_DNS='$(echo $dns)'"
+		} > "$RUN/uplink.state"
+		[ "$1" = bound ] && log "uplink $interface got $ip/$mask via ${gw:-none}"
+
+		if nets_overlap "$ip" "$mask" "$LAN_IP" 24; then
+			/usr/sbin/cheryl lan-readdress
+		fi
+		/usr/sbin/cheryl portal kick
+		# The Pi has no clock battery: set the time once the uplink works
+		# (fails quietly behind a portal; tried again on every renew)
+		setsid ntpd -n -q -p pool.ntp.org < /dev/null > /dev/null 2>&1 &
+		;;
+esac
+exit 0

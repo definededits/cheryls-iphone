@@ -1,0 +1,27 @@
+#!/bin/sh
+# Settings web page on port 80 (LAN only; the firewall blocks the uplink).
+
+PIDFILE=/run/cheryl/httpd.pid
+
+case "$1" in
+	start)
+		printf "Starting web page: "
+		mkdir -p /run/cheryl
+		start-stop-daemon -S -q -b -m -p "$PIDFILE" --exec /usr/sbin/httpd -- \
+			-f -p 80 -h /usr/share/cheryl/www && echo "OK" || echo "FAIL"
+		;;
+	stop)
+		printf "Stopping web page: "
+		start-stop-daemon -K -q -p "$PIDFILE"
+		rm -f "$PIDFILE"
+		echo "OK"
+		;;
+	restart)
+		$0 stop
+		$0 start
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+		;;
+esac

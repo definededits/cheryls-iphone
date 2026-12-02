@@ -1,0 +1,9 @@
+#!/bin/sh
+# DHCP hook for the management port (Ethernet when it isn't the uplink):
+# address only, no default
+# route or DNS, so the uplink stays the router's only way out.
+case "$1" in
+	deconfig) ip addr flush dev "$interface"; ip link set "$interface" up ;;
+	bound|renew) ip addr flush dev "$interface"; ip addr add "$ip/$mask" dev "$interface" ;;
+esac
+exit 0

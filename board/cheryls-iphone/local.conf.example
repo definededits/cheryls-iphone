@@ -1,0 +1,7 @@
+# Copy to board/cheryls-iphone/local.conf (ignored by git) to build your own
+# defaults into the image, so they never land in the public repo.
+# Anything from rootfs-overlay/etc/cheryl/defaults.conf can go here.
+# ADMIN_PASSWORD is turned into a hash at build time.
+AP_PSK='your-wifi-password'
+ADMIN_USER='admin'
+ADMIN_PASSWORD='your-admin-password'

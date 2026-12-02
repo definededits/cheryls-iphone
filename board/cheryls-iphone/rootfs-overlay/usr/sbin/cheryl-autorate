@@ -1,0 +1,195 @@
+#!/bin/sh
+# cheryl-autorate: keep CAKE's limits just under the uplink's real speed,
+# for links whose speed changes through the day (ship and hotel Wi-Fi).
+# Started by `cheryl shape` when SHAPE_MODE=auto.
+#
+# Once a second it measures latency to a few servers (AUTO_TARGETS) and how
+# much the link is carrying. Each server's latency is compared with its own
+# baseline, the best it gives when the link is quiet:
+#
+#   busy + latency well above baseline (AUTO_DELAY_MS, on 2 servers, twice
+#   in a row)  -> the queue is upstream of us: cut to just under what's
+#                 getting through (at least 15%)
+#   busy + latency near baseline                 -> room to spare: +5%
+#   quiet                                        -> leave the rate alone
+#
+# It stays within AUTO_MIN_* / AUTO_MAX_*. Latency is measured with ping;
+# if every ping fails (some networks block it), with DNS lookups of random
+# names through the uplink's resolver, then with HTTP requests.
+# State for the web page: /run/cheryl/autorate.state
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+STATE=$RUN/autorate.state
+echo $$ > "$RUN/autorate.pid"
+trap 'rm -f "$RUN/autorate.pid"; kill 0' TERM INT
+
+ms_now() { date +%s%N | cut -c1-13; }
+
+# probe METHOD TARGET -> prints RTT in ms, or -1
+probe() {
+	case "$1" in
+		icmp)
+			ping -c 1 -W 1 "$2" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\) ms.*/\1/p' | grep . || echo -1
+			;;
+		dns)
+			# A random name can't be cached, so this times a real lookup
+			# across the uplink. Every target uses the uplink's resolver.
+			ns=$(sed -n 's/^nameserver //p' "$RUN/resolv.upstream" | head -n 1)
+			name="cw$(hexdump -n 4 -e '/1 "%02x"' /dev/urandom).$2"
+			t0=$(ms_now)
+			if timeout 2 nslookup "$name" "$ns" > /dev/null 2>&1 ||
+				[ $(( $(ms_now) - t0 )) -lt 1900 ]; then
+				echo $(( $(ms_now) - t0 ))
+			else
+				echo -1
+			fi
+			;;
+		http)
+			t0=$(ms_now)
+			if timeout 2 wget -q --spider -T 2 "http://$2/" > /dev/null 2>&1 ||
+				[ $(( $(ms_now) - t0 )) -lt 1900 ]; then
+				echo $(( $(ms_now) - t0 ))
+			else
+				echo -1
+			fi
+			;;
+	esac
+}
+
+dns_names() { # names to look up under, per target slot
+	echo "example.com cloudflare.com google.com"
+}
+
+producer() {
+	method=icmp
+	fails=0
+	cycle=0
+	set -- $AUTO_TARGETS
+	ntarg=$#
+	while :; do
+		i=0
+		for t in $AUTO_TARGETS; do
+			i=$((i + 1))
+			if [ "$method" = dns ]; then
+				t=$(dns_names | cut -d' ' -f$i)
+				[ -n "$t" ] || t=example.com
+			fi
+			probe "$method" "$t" > "$RUN/autorate.p$i" &
+		done
+		wait
+		rtts=''
+		ok=0
+		i=0
+		while [ $i -lt "$ntarg" ]; do
+			i=$((i + 1))
+			r=$(head -n 1 "$RUN/autorate.p$i" 2>/dev/null)
+			[ -n "$r" ] || r=-1
+			[ "$r" != -1 ] && ok=$((ok + 1))
+			rtts="$rtts $r"
+		done
+		rx=$(cat "/sys/class/net/$IFB/statistics/tx_bytes" 2>/dev/null || echo 0)
+		tx=$(cat "/sys/class/net/$UP_IF/statistics/tx_bytes" 2>/dev/null || echo 0)
+		echo "$(ms_now) $rx $tx $method $ntarg$rtts"
+
+		# Fall back when nothing answers for 10 s; retry ping every 5 min
+		if [ $ok = 0 ]; then
+			fails=$((fails + 1))
+			if [ $fails -ge 10 ]; then
+				case "$method" in
+					icmp) method=dns ;;
+					dns) method=http ;;
+					http) method=icmp ;;
+				esac
+				fails=0
+				logger -t cheryl "autorate: switching latency probes to $method"
+			fi
+		else
+			fails=0
+		fi
+		cycle=$((cycle + 1))
+		if [ "$method" != icmp ] && [ $((cycle % 300)) = 0 ]; then
+			method=icmp
+		fi
+		sleep 1
+	done
+}
+
+controller() {
+	awk -v mind="$AUTO_MIN_DOWN_KBIT" -v maxd="$AUTO_MAX_DOWN_KBIT" \
+		-v minu="$AUTO_MIN_UP_KBIT" -v maxu="$AUTO_MAX_UP_KBIT" \
+		-v thr="$AUTO_DELAY_MS" '
+	BEGIN { down = maxd / 2; up = maxu / 2; if (down < mind) down = mind; if (up < minu) up = minu
+		bc = 0; cool = 0; first = 1 }
+	{
+		now = $1; rx = $2; tx = $3; method = $4; n = $5
+		if (first) {
+			prx = rx; ptx = tx; pt = now; first = 0; lastm = method
+			for (i = 1; i <= n; i++) if ($(5 + i) >= 0) base[i] = $(5 + i)
+			print_state(-1, -1, method); next
+		}
+		dt = (now - pt) / 1000; if (dt <= 0) dt = 1
+		ld = (rx - prx) * 8 / 1000 / dt; lu = (tx - ptx) * 8 / 1000 / dt
+		prx = rx; ptx = tx; pt = now
+		if (method != lastm) { delete base; lastm = method }
+		valid = 0; high = 0; worst = 0; bsum = 0; rsum = 0
+		quiet = (ld < 0.2 * down && lu < 0.2 * up)
+		for (i = 1; i <= n; i++) {
+			r = $(5 + i); if (r < 0) continue
+			valid++
+			if (!(i in base) || r < base[i]) base[i] = r
+			else if (quiet) base[i] = base[i] * 0.95 + r * 0.05
+			else base[i] = base[i] * 0.999 + r * 0.001
+			d = r - base[i]; if (d > worst) worst = d
+			if (d > thr) high++
+			bsum += base[i]; rsum += r
+		}
+		bloated = (valid >= 2 && high >= 2) || (valid == 1 && high == 1)
+		bc = bloated ? bc + 1 : 0
+		# Which direction is filling the queue? The one using more of its
+		# limit (downloads also send a trickle of ACKs up, so the busier one
+		# wins unless both are over half full). Its limit may be far above
+		# the real speed, so cut to just under what is actually getting through.
+		rd = ld / down; ru = lu / up
+		dbusy = ld > 100 && (rd >= ru || rd > 0.5)
+		ubusy = lu > 100 && (ru > rd || ru > 0.5)
+		if (cool > 0) cool--
+		else if (bc >= 2) {
+			if (dbusy) { nd = down * 0.85; if (ld * 0.9 < nd) nd = ld * 0.9; down = nd < mind ? mind : nd }
+			if (ubusy) { nu = up * 0.85; if (lu * 0.9 < nu) nu = lu * 0.9; up = nu < minu ? minu : nu }
+			if (dbusy || ubusy) { cool = 2; bc = 0 }
+		} else if (!bloated) {
+			if (ld > 0.75 * down) { down = down * 1.05; if (down > maxd) down = maxd }
+			if (lu > 0.75 * up) { up = up * 1.05; if (up > maxu) up = maxu }
+		}
+		print_state(valid ? rsum / valid : -1, valid ? bsum / valid : -1, method)
+	}
+	function print_state(rtt, b, m) {
+		printf "%d %d %.0f %.0f %.0f %.0f %s\n", down, up, rtt, b, ld, lu, m
+		fflush()
+	}'
+}
+
+applier() {
+	lastd=''
+	lastu=''
+	while read -r d u rtt b ld lu m; do
+		if [ "$d" != "$lastd" ]; then
+			tc qdisc change dev "$IFB" root cake bandwidth "${d}kbit" 2>/dev/null
+			[ -n "$lastd" ] && [ $((d * 10)) -lt $((lastd * 9)) ] &&
+				logger -t cheryl "autorate: download limit ${lastd} -> ${d} kbit/s (latency ${rtt} ms, baseline ${b} ms)"
+			lastd=$d
+		fi
+		if [ "$u" != "$lastu" ]; then
+			tc qdisc change dev "$UP_IF" root cake bandwidth "${u}kbit" 2>/dev/null
+			lastu=$u
+		fi
+		printf "AUTO_DOWN='%s' AUTO_UP='%s' AUTO_RTT='%s' AUTO_BASE='%s' AUTO_LOAD_DOWN='%s' AUTO_LOAD_UP='%s' AUTO_METHOD='%s'\n" \
+			"$d" "$u" "$rtt" "$b" "$ld" "$lu" "$m" > "$STATE.tmp"
+		mv -f "$STATE.tmp" "$STATE"
+	done
+}
+
+logger -t cheryl "autorate: started ($AUTO_MIN_DOWN_KBIT-$AUTO_MAX_DOWN_KBIT down, $AUTO_MIN_UP_KBIT-$AUTO_MAX_UP_KBIT up kbit/s)"
+producer | controller | applier

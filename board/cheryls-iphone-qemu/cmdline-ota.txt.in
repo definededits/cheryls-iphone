@@ -1,0 +1,1 @@
+root=@ROOT@ rootfstype=ext4 rootwait ro console=ttyAMA0 cheryl.slot=@SLOT@ cheryl.data=/dev/vda4 cheryl.boot=/dev/vda1

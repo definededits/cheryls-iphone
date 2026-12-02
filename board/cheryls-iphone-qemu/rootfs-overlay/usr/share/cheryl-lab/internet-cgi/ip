@@ -1,0 +1,4 @@
+#!/bin/sh
+# Echo the caller's address: the router's uplink address normally, the
+# VPN server's when traffic comes through the tunnel
+printf 'Content-Type: text/plain\r\n\r\n%s\n' "$REMOTE_ADDR"

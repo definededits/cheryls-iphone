@@ -1,0 +1,21 @@
+# BusyBox additions for Cheryl's iPhone.
+# Web page server with CGI, plus `httpd -d` for URL decoding in scripts
+CONFIG_HTTPD=y
+CONFIG_FEATURE_HTTPD_CGI=y
+CONFIG_FEATURE_HTTPD_ERROR_PAGES=y
+CONFIG_FEATURE_HTTPD_ENCODE_URL_STR=y
+# Probe timeouts for captive portal detection
+CONFIG_TIMEOUT=y
+# Time sync once the portal lets us out
+CONFIG_NTPD=y
+# Used by the QEMU lab's fake hotel portal
+CONFIG_NC=y
+CONFIG_NC_SERVER=y
+CONFIG_NC_EXTRA=y
+# logread: a 64 KB in-memory system log (debug mode logs to /data instead)
+CONFIG_FEATURE_IPC_SYSLOG=y
+CONFIG_FEATURE_IPC_SYSLOG_BUFFER_SIZE=64
+CONFIG_LOGREAD=y
+CONFIG_FEATURE_LOGREAD_REDUCED_LOCKING=y
+# Millisecond timing for cheryl-autorate (date +%N)
+CONFIG_FEATURE_DATE_NANO=y

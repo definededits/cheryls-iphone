@@ -1,0 +1,17 @@
+#!/bin/sh
+# QEMU only: the virtual hotel/ship/phone lab. (cheryl brings up eth0 as
+# the management link.)
+
+case "$1" in
+	start)
+		printf "Starting test lab: "
+		/usr/sbin/cheryl-lab start && echo "OK" || echo "FAIL"
+		;;
+	stop)
+		/usr/sbin/cheryl-lab stop
+		;;
+	*)
+		echo "Usage: $0 {start|stop}"
+		exit 1
+		;;
+esac

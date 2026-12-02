@@ -1,0 +1,801 @@
+#!/bin/sh
+# cheryl: control the travel router.
+#
+#   cheryl start | stop | restart     whole network stack
+#   cheryl roles                      pick AP / uplink interfaces
+#   cheryl ap start|stop|restart      5 GHz access point (hostapd)
+#   cheryl uplink start|stop|restart  hotel Wi-Fi or wired uplink
+#   cheryl firewall                   load the nftables ruleset
+#   cheryl shape                      apply CAKE fair sharing
+#   cheryl portal check|watch|kick    captive portal detection
+#   cheryl status                     JSON status (used by the web page)
+#   cheryl get KEY | set KEY VALUE | unset KEY
+#   cheryl factory-reset              wipe settings and reboot
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+# ---------------------------------------------------------------------------
+# Roles
+# ---------------------------------------------------------------------------
+
+wait_for_adapters() {
+	# Both roles pinned to interface names: nothing to wait for
+	case "$AP_IFACE$UPLINK_IFACE" in
+		*usb*|*builtin*) ;;
+		*) [ -n "$AP_IFACE" ] && [ -n "$UPLINK_IFACE" ] && return 0 ;;
+	esac
+	want=$EXPECTED_ADAPTERS
+	n=0
+	while [ "$n" -lt "$ADAPTER_WAIT" ]; do
+		[ "$(wifi_external | wc -l)" -ge "$want" ] && return 0
+		# Roles named by kind: one USB adapter plus the built-in radio is enough
+		case "$AP_IFACE$UPLINK_IFACE" in
+			*usb*) [ "$(wifi_external | wc -l)" -ge 1 ] && [ -n "$(wifi_onboard)" ] && return 0 ;;
+		esac
+		sleep 1
+		n=$((n + 1))
+	done
+	log "found $(wifi_external | wc -l) of $EXPECTED_ADAPTERS USB Wi-Fi adapters after ${ADAPTER_WAIT}s"
+}
+
+do_roles() {
+	ap=''
+	up=''
+	up_type=wifi
+	ext=$(wifi_external)
+	onb=$(wifi_onboard)
+
+	# AP_IFACE / UPLINK_IFACE may name an interface, or a kind of radio:
+	# "builtin" (the Pi's own Wi-Fi) or "usb" (first USB adapter), which
+	# stays right even if the wlanN numbering changes between boots
+	pick() { # pick KIND EXCLUDE
+		case "$1" in
+			builtin) list=$onb ;;
+			usb) list=$ext ;;
+			*) echo "$1"; return ;;
+		esac
+		for i in $list; do
+			[ "$i" = "$2" ] && continue
+			echo "$i"
+			return
+		done
+	}
+	AP_IFACE=$(pick "$AP_IFACE" '')
+
+	if [ "$AP_IFACE" = none ]; then
+		ap=''
+	elif [ -n "$AP_IFACE" ]; then
+		iface_exists "$AP_IFACE" && ap=$AP_IFACE
+	else
+		ap=$(echo "$ext" | sed -n 1p)
+		[ -z "$ap" ] && ap=$(echo "$onb" | sed -n 1p)
+	fi
+
+	# Uplink: a second USB adapter, else Ethernet if a cable is plugged in,
+	# else the built-in Wi-Fi, else Ethernet anyway
+	eth_link=0
+	[ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = 1 ] && [ "$MGMT_IFACE" != eth0 ] && eth_link=1
+	UPLINK_IFACE=$(pick "$UPLINK_IFACE" "$ap")
+	if [ -n "$UPLINK_IFACE" ]; then
+		iface_exists "$UPLINK_IFACE" && up=$UPLINK_IFACE
+	else
+		for i in $ext; do
+			[ "$i" = "$ap" ] && continue
+			up=$i
+			break
+		done
+		[ -z "$up" ] && [ $eth_link = 1 ] && up=eth0
+		if [ -z "$up" ]; then
+			for i in $onb; do
+				[ "$i" = "$ap" ] && continue
+				up=$i
+				break
+			done
+		fi
+	fi
+	if [ -n "$up" ] && ! iface_is_wifi "$up"; then
+		up_type=wired
+	fi
+	if [ -z "$up" ] && iface_exists eth0 && [ "$MGMT_IFACE" != eth0 ]; then
+		up=eth0
+		up_type=wired
+	fi
+
+	# Ethernet that isn't the uplink is a management port by default: an
+	# address from whatever it's plugged into, nothing routed or bridged.
+	# Bridging it into the LAN (ETH_LAN=1) would put our DHCP server on
+	# that network, so it's only for a cable straight to your own device.
+	lan_ports=''
+	mgmt=$MGMT_IFACE
+	if iface_exists eth0 && [ "$up" != eth0 ] && [ "$MGMT_IFACE" != eth0 ]; then
+		if [ "$ETH_LAN" = 1 ]; then
+			lan_ports=eth0
+		elif [ -z "$mgmt" ]; then
+			mgmt=eth0
+		fi
+	fi
+
+	{
+		echo "AP_IF='$ap'"
+		echo "UP_IF='$up'"
+		echo "UP_TYPE='$up_type'"
+		echo "LAN_PORTS='$lan_ports'"
+		echo "MGMT_IF='$mgmt'"
+	} > "$RUN/roles"
+	AP_IF=$ap UP_IF=$up UP_TYPE=$up_type LAN_PORTS=$lan_ports MGMT_IF=$mgmt
+	log "roles: ap=${ap:-none} uplink=${up:-none} ($up_type) lan-ports=${LAN_PORTS:-none} mgmt=${MGMT_IF:-none}"
+}
+
+# ---------------------------------------------------------------------------
+# LAN: bridge, address, DHCP/DNS
+# ---------------------------------------------------------------------------
+
+lan_up() {
+	[ -f "$RUN/lan" ] || echo "LAN_IP='$LAN_ADDR'" > "$RUN/lan"
+	. "$RUN/lan"
+	if ! iface_exists "$LAN_BR"; then
+		ip link add "$LAN_BR" type bridge
+		echo 0 > "/sys/class/net/$LAN_BR/bridge/forward_delay" 2>/dev/null
+	fi
+	ip addr flush dev "$LAN_BR"
+	ip addr add "$LAN_IP/24" dev "$LAN_BR"
+	ip link set "$LAN_BR" up
+	for p in $LAN_PORTS; do
+		ip link set "$p" up
+		ip link set "$p" master "$LAN_BR"
+	done
+	echo 1 > /proc/sys/net/ipv4/ip_forward
+	# IPv4 only: hotel and ship networks rarely give working IPv6, and
+	# a half-working IPv6 path makes clients slow.
+	echo 1 > "/proc/sys/net/ipv6/conf/$LAN_BR/disable_ipv6" 2>/dev/null
+	dns_start
+}
+
+dns_start() {
+	pfx=$(lan_prefix "$LAN_IP")
+	[ -f "$RUN/resolv.upstream" ] || : > "$RUN/resolv.upstream"
+	upstream="resolv-file=$RUN/resolv.upstream"
+	# VPN up: ask the VPN's DNS server, through the tunnel
+	vpn_dns=$(sed -n "s/.*VPN_DNS='\([0-9.]*\)'.*/\1/p" "$RUN/vpn.state" 2>/dev/null)
+	[ -n "$vpn_dns" ] && upstream="no-resolv
+server=$vpn_dns"
+	extra=''
+	[ "$ADBLOCK_ENABLE" = 1 ] && [ -s "$CONF_DIR/adblock.hosts" ] &&
+		extra="addn-hosts=$CONF_DIR/adblock.hosts"
+	cat > "$RUN/dnsmasq.conf" <<-EOF
+	# Generated by cheryl. Do not edit.
+	interface=$LAN_BR
+	interface=lo
+	bind-dynamic
+	$upstream
+	$extra
+	dhcp-range=$pfx.10,$pfx.99,255.255.255.0,$DHCP_LEASE
+	dhcp-option=option:router,$LAN_IP
+	dhcp-option=option:dns-server,$LAN_IP
+	dhcp-leasefile=$RUN/dnsmasq.leases
+	dhcp-authoritative
+	domain=lan
+	local=/lan/
+	address=/cruise-wifi.com/$LAN_IP
+	address=/cheryl.lan/$LAN_IP
+	address=/router.lan/$LAN_IP
+	cache-size=1000
+	# Portals often answer DNS with their own address until you log in.
+	# Keep cached answers short so the real ones show up right after.
+	max-cache-ttl=60
+	neg-ttl=5
+	EOF
+	kill_pidfile "$RUN/dnsmasq.pid"
+	usleep 200000
+	dnsmasq -C "$RUN/dnsmasq.conf" -x "$RUN/dnsmasq.pid"
+	echo "nameserver 127.0.0.1" > /tmp/resolv.conf
+}
+
+# Called from the uplink DHCP hook when the hotel uses our LAN subnet.
+lan_readdress() {
+	new=$LAN_ALT_ADDR
+	[ "$LAN_IP" = "$LAN_ALT_ADDR" ] && new=$LAN_ADDR
+	log "uplink subnet overlaps LAN $LAN_IP/24, moving LAN to $new/24"
+	echo "LAN_IP='$new'" > "$RUN/lan"
+	LAN_IP=$new
+	lan_up
+	do_firewall
+	# Kick Wi-Fi clients so they reconnect and pick up the new subnet
+	ap_restart
+}
+
+# ---------------------------------------------------------------------------
+# Access point
+# ---------------------------------------------------------------------------
+
+# ap_conf BAND WIDE: write hostapd.conf. BAND is 5 or 2.4; WIDE=1 asks for
+# the widest channel the radio supports.
+ap_conf() {
+	band=$1
+	wide=$2
+	info=$(phy_info "$AP_IF")
+	ssid_hex=$(printf '%s' "$AP_SSID" | hexdump -v -e '/1 "%02x"')
+	{
+		echo "# Generated by cheryl. Do not edit."
+		echo "interface=$AP_IF"
+		echo "bridge=$LAN_BR"
+		echo "driver=nl80211"
+		echo "ctrl_interface=$HOSTAPD_CTRL"
+		echo "ssid2=$ssid_hex"
+		echo "utf8_ssid=1"
+		echo "country_code=$COUNTRY"
+		echo "ieee80211d=1"
+		echo "max_num_sta=$AP_MAX_CLIENTS"
+		echo "wmm_enabled=1"
+		echo "auth_algs=1"
+		echo "wpa=2"
+		echo "wpa_key_mgmt=WPA-PSK"
+		echo "rsn_pairwise=CCMP"
+		echo "wpa_passphrase=$AP_PSK"
+		echo "ieee80211n=1"
+		if [ "$band" = 5 ]; then
+			echo "hw_mode=a"
+			echo "channel=$AP_CHANNEL_5"
+			if [ "$wide" = 1 ] && echo "$info" | grep -q 'HT20/HT40'; then
+				# 36/40/44/48 form one 80 MHz block centred on 42
+				case "$AP_CHANNEL_5" in
+					36|44) echo "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]" ;;
+					40|48) echo "ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]" ;;
+				esac
+				if echo "$info" | grep -q 'VHT Capabilities'; then
+					echo "ieee80211ac=1"
+					case "$AP_CHANNEL_5" in
+						36|40|44|48)
+							echo "vht_oper_chwidth=1"
+							echo "vht_oper_centr_freq_seg0_idx=42"
+							;;
+					esac
+				fi
+			fi
+		else
+			echo "hw_mode=g"
+			echo "channel=$AP_CHANNEL_2G"
+		fi
+	} > "$RUN/hostapd.conf"
+}
+
+ap_try() {
+	ap_conf "$1" "$2"
+	kill_pidfile "$RUN/hostapd.pid"
+	if hostapd -B -P "$RUN/hostapd.pid" "$RUN/hostapd.conf" > "$RUN/hostapd.log" 2>&1; then
+		# hostapd can daemonise and then fail to enable the AP
+		n=0
+		while [ $n -lt 20 ]; do
+			st=$(hostapd_cli -p "$HOSTAPD_CTRL" -i "$AP_IF" status 2>/dev/null | sed -n 's/^state=//p')
+			[ "$st" = ENABLED ] && return 0
+			[ -n "$st" ] && [ "$st" != COUNTRY_UPDATE ] && [ "$st" != HT_SCAN ] && [ "$st" != UNINITIALIZED ] && break
+			usleep 250000
+			n=$((n + 1))
+		done
+	fi
+	kill_pidfile "$RUN/hostapd.pid"
+	return 1
+}
+
+ap_start() {
+	if [ -z "$AP_IF" ]; then
+		log "no access point interface"
+		echo "AP_STATE='none'" > "$RUN/ap.state"
+		return 0
+	fi
+	iw reg set "$COUNTRY" 2>/dev/null
+	ip link set "$AP_IF" up 2>/dev/null
+	for attempt in "5 1" "5 0" "2.4 0"; do
+		set -- $attempt
+		[ "$1" = 5 ] && [ "$AP_BAND" != 5 ] && continue
+		[ "$1" = 5 ] && ! phy_has_band "$AP_IF" 2 && continue
+		if ap_try "$1" "$2"; then
+			ch=$(sed -n 's/^channel=//p' "$RUN/hostapd.conf")
+			echo "AP_STATE='up' AP_BAND_USED='$1' AP_CH='$ch' AP_WIDE='$2'" > "$RUN/ap.state"
+			log "access point up on $AP_IF, ${1} GHz channel $ch"
+			return 0
+		fi
+		log "access point failed at ${1} GHz (wide=$2), see $RUN/hostapd.log"
+	done
+	echo "AP_STATE='failed'" > "$RUN/ap.state"
+	return 1
+}
+
+ap_stop() {
+	kill_pidfile "$RUN/hostapd.pid"
+}
+
+ap_restart() {
+	ap_stop
+	usleep 500000
+	ap_start
+}
+
+# ---------------------------------------------------------------------------
+# Uplink
+# ---------------------------------------------------------------------------
+
+wpa_conf_seed() {
+	[ -s "$WPA_CONF" ] && return 0
+	mkdir -p "$CONF_DIR"
+	cat > "$WPA_CONF" <<-EOF
+	ctrl_interface=$WPA_CTRL
+	update_config=1
+	country=$COUNTRY
+	ap_scan=1
+	EOF
+	sync
+}
+
+# Apply UPLINK_MAC (or the hardware address) to the uplink interface.
+mac_apply() {
+	perm=$(iface_perm_mac "$UP_IF")
+	want=${UPLINK_MAC:-$perm}
+	cur=$(iface_mac "$UP_IF")
+	[ "$want" = "$cur" ] && return 0
+	ip link set "$UP_IF" down
+	if ip link set "$UP_IF" address "$want"; then
+		log "uplink $UP_IF MAC set to $want"
+	else
+		log "could not set uplink MAC to $want"
+	fi
+	ip link set "$UP_IF" up
+}
+
+uplink_start() {
+	[ -n "$UP_IF" ] || { log "no uplink interface"; return 0; }
+	iface_perm_mac "$UP_IF" > /dev/null
+	mac_apply
+	ip link set "$UP_IF" up
+	echo 1 > "/proc/sys/net/ipv6/conf/$UP_IF/disable_ipv6" 2>/dev/null
+	if [ "$UP_TYPE" = wifi ]; then
+		wpa_conf_seed
+		wpa_supplicant -B -i "$UP_IF" -D nl80211 -c "$WPA_CONF" \
+			-P "$RUN/wpa_supplicant.pid"
+		n=0
+		while [ ! -S "$WPA_CTRL/$UP_IF" ] && [ $n -lt 20 ]; do
+			usleep 250000
+			n=$((n + 1))
+		done
+		wpa_cli -p "$WPA_CTRL" -i "$UP_IF" -B -P "$RUN/wpa_cli.pid" \
+			-a /usr/lib/cheryl/wpa-action
+	fi
+	# -f in the background: never hold up boot waiting for a lease
+	setsid udhcpc -f -i "$UP_IF" -R -t 4 -T 3 -A 5 -p "$RUN/udhcpc.pid" \
+		-s /usr/lib/cheryl/udhcpc-uplink -x "hostname:$UPLINK_HOSTNAME" \
+		< /dev/null > /dev/null 2>&1 &
+	do_shape
+}
+
+uplink_stop() {
+	autorate_stop
+	kill_pidfile "$RUN/wpa_cli.pid"
+	kill_pidfile "$RUN/udhcpc.pid"
+	kill_pidfile "$RUN/wpa_supplicant.pid"
+	usleep 300000
+	if [ -n "$UP_IF" ]; then
+		ip addr flush dev "$UP_IF" 2>/dev/null
+		tc qdisc del dev "$UP_IF" root 2>/dev/null
+		tc qdisc del dev "$UP_IF" ingress 2>/dev/null
+	fi
+	: > "$RUN/resolv.upstream"
+	rm -f "$RUN/uplink.state"
+}
+
+uplink_restart() {
+	uplink_stop
+	uplink_start
+	portal_kick
+}
+
+# ---------------------------------------------------------------------------
+# Firewall and NAT
+# ---------------------------------------------------------------------------
+
+do_firewall() {
+	up=${UP_IF:-none}
+	mgmt=''
+	# The management port answers SSH and the web page only in debug mode
+	# (or always, where the platform says so: QEMU)
+	if [ -n "$MGMT_IF" ] && { [ "$MGMT_OPEN" = 1 ] || [ -e "$RUN/debug" ]; }; then
+		mgmt="iifname \"$MGMT_IF\" tcp dport { 22, 80 } accept
+	        iifname \"$MGMT_IF\" icmp type echo-request accept"
+	fi
+	# Debug mode (cheryl-debug on the boot partition): reachable from the
+	# uplink side too, e.g. from your home LAN over Ethernet
+	[ -e "$RUN/debug" ] && mgmt="$mgmt
+	        iifname \"$up\" tcp dport { 22, 80 } accept
+	        iifname \"$up\" icmp type echo-request accept"
+	ttl=''
+	[ "$FIX_TTL" = 1 ] && ttl="oifname \"$up\" ip ttl set 64"
+	# VPN home: LAN traffic leaves through wg0 instead
+	vpn=''
+	vpn_nat=''
+	if ip link show wg0 > /dev/null 2>&1; then
+		vpn="iifname \"$LAN_BR\" oifname \"wg0\" accept"
+		vpn_nat="oifname \"wg0\" masquerade"
+	fi
+	# Data usage: per-device byte counters (read by cheryl-extras)
+	usage=''
+	if [ "$USAGE_ENABLE" = 1 ]; then
+		usage="set usage_down { type ipv4_addr; size 1024; flags dynamic; }
+	    set usage_up { type ipv4_addr; size 1024; flags dynamic; }
+	    chain usage {
+	        type filter hook forward priority filter - 10; policy accept;
+	        oifname \"$LAN_BR\" update @usage_down { ip daddr counter }
+	        iifname \"$LAN_BR\" update @usage_up { ip saddr counter }
+	    }"
+	fi
+	cat > "$RUN/firewall.nft" <<-EOF
+	# Generated by cheryl. Do not edit.
+	table inet cheryl
+	delete table inet cheryl
+	table inet cheryl {
+	    $usage
+	    chain input {
+	        type filter hook input priority filter; policy drop;
+	        iif lo accept
+	        ct state established,related accept
+	        ct state invalid drop
+	        iifname "$LAN_BR" udp dport { 53, 67 } accept
+	        iifname "$LAN_BR" tcp dport { 22, 53, 80 } accept
+	        iifname "$LAN_BR" icmp type echo-request accept
+	        iifname "$up" udp sport 67 udp dport 68 accept
+	        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
+	        $mgmt
+	    }
+	    chain forward {
+	        type filter hook forward priority filter; policy drop;
+	        ct state established,related accept
+	        iifname "$LAN_BR" oifname "$up" accept
+	        $vpn
+	    }
+	    chain postrouting {
+	        type nat hook postrouting priority srcnat;
+	        oifname "$up" masquerade
+	        $vpn_nat
+	    }
+	    chain mangle_out {
+	        type filter hook postrouting priority mangle;
+	        $ttl
+	    }
+	}
+	EOF
+	nft -f "$RUN/firewall.nft" || log "firewall failed to load"
+}
+
+# ---------------------------------------------------------------------------
+# CAKE fair sharing
+# ---------------------------------------------------------------------------
+
+do_shape() {
+	[ -n "$UP_IF" ] || return 0
+	iface_exists "$UP_IF" || return 0
+	autorate_stop
+	bw_up=unlimited
+	bw_down=unlimited
+	if [ "$SHAPE_MODE" = auto ]; then
+		# Start in the middle; cheryl-autorate moves it from there
+		bw_up="bandwidth $((AUTO_MAX_UP_KBIT / 2))kbit"
+		bw_down="bandwidth $((AUTO_MAX_DOWN_KBIT / 2))kbit"
+	else
+		[ "${SHAPE_UP_KBIT:-0}" -gt 0 ] 2>/dev/null && bw_up="bandwidth ${SHAPE_UP_KBIT}kbit"
+		[ "${SHAPE_DOWN_KBIT:-0}" -gt 0 ] 2>/dev/null && bw_down="bandwidth ${SHAPE_DOWN_KBIT}kbit"
+	fi
+
+	# Upload: share fairly between LAN hosts (nat = look through NAT)
+	tc qdisc replace dev "$UP_IF" root cake $bw_up besteffort dual-srchost nat ||
+		log "CAKE egress failed on $UP_IF"
+
+	# Download: redirect ingress through an IFB so CAKE can shape it
+	modprobe -q ifb numifbs=0 2>/dev/null
+	iface_exists "$IFB" || ip link add "$IFB" type ifb
+	ip link set "$IFB" up
+	tc qdisc del dev "$UP_IF" ingress 2>/dev/null
+	tc qdisc add dev "$UP_IF" handle ffff: ingress &&
+		tc filter add dev "$UP_IF" parent ffff: matchall \
+			action mirred egress redirect dev "$IFB" ||
+		log "ingress redirect failed on $UP_IF"
+	tc qdisc replace dev "$IFB" root cake $bw_down besteffort dual-dsthost nat ingress ||
+		log "CAKE ingress failed on $IFB"
+
+	if [ "$SHAPE_MODE" = auto ]; then
+		setsid /usr/sbin/cheryl-autorate < /dev/null > /dev/null 2>&1 &
+	fi
+}
+
+autorate_stop() {
+	pid=$(cat "$RUN/autorate.pid" 2>/dev/null)
+	# It runs in its own session: stop the whole pipeline
+	[ -n "$pid" ] && kill -TERM "-$pid" 2>/dev/null
+	kill "$pid" 2>/dev/null
+	rm -f "$RUN/autorate.pid" "$RUN/autorate.state"
+}
+
+# ---------------------------------------------------------------------------
+# Captive portal detection
+# ---------------------------------------------------------------------------
+
+PROBE_URL=http://captive.apple.com/hotspot-detect.html
+PROBE2_URL=http://connectivitycheck.gstatic.com/generate_204
+
+# Writes STATE (nolink|offline|portal|online) and PORTAL_URL to portal.state
+portal_check() {
+	state=offline
+	url=''
+	if [ ! -s "$RUN/uplink.state" ]; then
+		state=nolink
+	else
+		hdr=$RUN/probe.hdr
+		body=$RUN/probe.body
+		rm -f "$hdr" "$body"
+		timeout 15 wget -q -S -T 8 -U 'CaptiveNetworkSupport wispr' \
+			-O "$body" "$PROBE_URL" 2> "$hdr"
+		if grep -q 'Success' "$body" 2>/dev/null && ! grep -qi '^ *location:' "$hdr"; then
+			state=online
+		elif grep -q 'HTTP/' "$hdr"; then
+			state=portal
+			url=$(sed -n 's/^ *[Ll]ocation: *//p' "$hdr" | tr -d '\r' | sed -n 1p)
+			[ -n "$url" ] || url=$PROBE_URL
+		else
+			# Apple unreachable: try Google's check before calling it offline
+			timeout 15 wget -q -S -T 8 -O /dev/null "$PROBE2_URL" 2> "$hdr"
+			if grep -q 'HTTP/1.[01] 204' "$hdr"; then
+				state=online
+			elif grep -q 'HTTP/' "$hdr"; then
+				state=portal
+				url=$(sed -n 's/^ *[Ll]ocation: *//p' "$hdr" | tr -d '\r' | sed -n 1p)
+				[ -n "$url" ] || url=$PROBE2_URL
+			fi
+		fi
+	fi
+	old=$(sed -n "s/^STATE='\(.*\)'.*/\1/p" "$RUN/portal.state" 2>/dev/null)
+	printf "STATE='%s'\nPORTAL_URL=%s\nCHECKED='%s'\n" "$state" \
+		"$(sh_quote "$url")" "$(date +%s)" > "$RUN/portal.state.tmp"
+	mv -f "$RUN/portal.state.tmp" "$RUN/portal.state"
+	if [ "$state" != "$old" ]; then
+		log "internet: $state${url:+ ($url)}"
+		# Signed in before, and the portal is back: the session expired
+		if [ "$old" = online ] && [ "$state" = portal ]; then
+			date +%s > "$RUN/portal.expired"
+			log "internet: the portal session expired, sign in again"
+		fi
+		[ "$state" = online ] && rm -f "$RUN/portal.expired"
+		# Drop DNS answers cached while the portal was hijacking DNS
+		[ "$state" = online ] && kill -HUP "$(cat "$RUN/dnsmasq.pid" 2>/dev/null)" 2>/dev/null
+	fi
+	echo "$state"
+}
+
+portal_watch() {
+	echo $$ > "$RUN/portal-watch.pid"
+	trap 'kill $sp 2>/dev/null' USR1
+	trap 'rm -f "$RUN/portal-watch.pid"; exit 0' TERM INT
+	while :; do
+		st=$(portal_check)
+		case "$st" in
+			online) n=300 ;;
+			portal) n=15 ;;
+			*) n=20 ;;
+		esac
+		sleep "$n" &
+		sp=$!
+		wait $sp 2>/dev/null
+	done
+}
+
+portal_kick() {
+	pid=$(cat "$RUN/portal-watch.pid" 2>/dev/null)
+	[ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Status (JSON)
+# ---------------------------------------------------------------------------
+
+kv() { # kv NAME VALUE [last]
+	printf '%s:%s%s' "$(json_str "$1")" "$(json_str "$2")" "${3:+}"
+}
+
+do_status() {
+	[ -f "$RUN/portal.state" ] && . "$RUN/portal.state"
+	[ -f "$RUN/ap.state" ] && . "$RUN/ap.state"
+	[ -f "$RUN/uplink.state" ] && . "$RUN/uplink.state"
+	up_ssid=''
+	up_signal=''
+	wpa_state=''
+	if [ "$UP_TYPE" = wifi ] && [ -n "$UP_IF" ]; then
+		ws=$(wpa_cli -p "$WPA_CTRL" -i "$UP_IF" status 2>/dev/null)
+		wpa_state=$(echo "$ws" | sed -n 's/^wpa_state=//p')
+		up_ssid=$(echo "$ws" | sed -n 's/^ssid=//p')
+		up_signal=$(iw dev "$UP_IF" link 2>/dev/null | sed -n 's/^[[:space:]]*signal: \(-*[0-9]*\).*/\1/p')
+	fi
+	mac_mode=hardware
+	[ -n "$UPLINK_MAC" ] && mac_mode=custom
+	printf '{'
+	kv hostname "$(hostname)"; printf ','
+	kv version "$(cat /etc/cheryl/version 2>/dev/null)"; printf ','
+	kv uptime "$(cut -d' ' -f1 /proc/uptime)"; printf ','
+	printf '"internet":{'
+	kv state "${STATE:-unknown}"; printf ','
+	kv portal_url "$PORTAL_URL"; printf ','
+	kv checked "$CHECKED"
+	printf '},"ap":{'
+	kv iface "$AP_IF"; printf ','
+	kv state "${AP_STATE:-down}"; printf ','
+	kv ssid "$AP_SSID"; printf ','
+	kv band "$AP_BAND_USED"; printf ','
+	kv channel "$AP_CH"; printf ','
+	kv country "$COUNTRY"
+	printf '},"uplink":{'
+	kv iface "$UP_IF"; printf ','
+	kv type "$UP_TYPE"; printf ','
+	kv wpa_state "$wpa_state"; printf ','
+	kv ssid "$up_ssid"; printf ','
+	kv signal "$up_signal"; printf ','
+	kv ip "$UP_ADDR"; printf ','
+	kv gateway "$UP_GW"; printf ','
+	kv dns "$UP_DNS"; printf ','
+	kv mac "$(iface_mac "$UP_IF")"; printf ','
+	kv hw_mac "$( [ -n "$UP_IF" ] && iface_perm_mac "$UP_IF")"; printf ','
+	kv mac_mode "$mac_mode"
+	printf '},"lan":{'
+	kv ip "$LAN_IP"
+	[ -f "$RUN/autorate.state" ] && . "$RUN/autorate.state"
+	printf '},"shaping":{'
+	kv mode "$SHAPE_MODE"; printf ','
+	kv down_kbit "$SHAPE_DOWN_KBIT"; printf ','
+	kv up_kbit "$SHAPE_UP_KBIT"; printf ','
+	kv auto_min_down "$AUTO_MIN_DOWN_KBIT"; printf ','
+	kv auto_max_down "$AUTO_MAX_DOWN_KBIT"; printf ','
+	kv auto_min_up "$AUTO_MIN_UP_KBIT"; printf ','
+	kv auto_max_up "$AUTO_MAX_UP_KBIT"; printf ','
+	kv auto_down "$AUTO_DOWN"; printf ','
+	kv auto_up "$AUTO_UP"; printf ','
+	kv auto_rtt "$AUTO_RTT"; printf ','
+	kv auto_base "$AUTO_BASE"; printf ','
+	kv auto_method "$AUTO_METHOD"; printf ','
+	kv fix_ttl "$FIX_TTL"
+	exp=$(cat "$RUN/portal.expired" 2>/dev/null)
+	eval "$(/usr/sbin/cheryl-extras vpn-status)"
+	[ -f "$CONF_DIR/adblock.meta" ] && . "$CONF_DIR/adblock.meta"
+	[ -f "$RUN/adblock.state" ] && . "$RUN/adblock.state"
+	[ -f "$RUN/ota-pull.state" ] && . "$RUN/ota-pull.state"
+	printf '},"extras":{'
+	kv adblock "$ADBLOCK_ENABLE"; printf ','
+	kv adblock_count "$ADBLOCK_COUNT"; printf ','
+	kv adblock_updated "$ADBLOCK_UPDATED"; printf ','
+	kv adblock_error "$ADBLOCK_ERROR"; printf ','
+	kv usage "$USAGE_ENABLE"; printf ','
+	kv autoreconnect "$AUTORECONNECT_ENABLE"; printf ','
+	kv portal_expired "$exp"; printf ','
+	kv vpn "$VPN_ENABLE"; printf ','
+	kv vpn_state "$VPN_STATE"; printf ','
+	kv vpn_handshake_age "$VPN_HANDSHAKE_AGE"; printf ','
+	kv vpn_endpoint "$VPN_ENDPOINT"; printf ','
+	kv ota_pull "$( [ -x /usr/sbin/cheryl-ota ] && echo "$OTA_PULL" || echo unavailable)"; printf ','
+	kv ota_available "$OTA_AVAILABLE"; printf ','
+	kv ota_new_version "$OTA_NEW_VERSION"; printf ','
+	kv ota_checked "$OTA_CHECKED"; printf ','
+	kv ota_error "$OTA_ERROR"; printf ','
+	kv ota_result "$( [ -f /data/ota/state ] && sed -n 's/^RESULT=//p' /data/ota/state)"
+	printf '},"clients":['
+	first=1
+	if [ -f "$RUN/dnsmasq.leases" ]; then
+		while read -r exp mac ip name rest; do
+			[ $first = 1 ] || printf ','
+			first=0
+			[ "$name" = '*' ] && name=''
+			printf '{'
+			kv mac "$mac"; printf ','
+			kv ip "$ip"; printf ','
+			kv name "$name"; printf ','
+			kv expires "$exp"
+			printf '}'
+		done < "$RUN/dnsmasq.leases"
+	fi
+	printf ']}\n'
+}
+
+# ---------------------------------------------------------------------------
+# Whole stack
+# ---------------------------------------------------------------------------
+
+mgmt_start() {
+	[ -n "$MGMT_IF" ] || return 0
+	pid_alive "$RUN/udhcpc-mgmt.pid" && return 0
+	ip link set "$MGMT_IF" up
+	echo 1 > "/proc/sys/net/ipv6/conf/$MGMT_IF/disable_ipv6" 2>/dev/null
+	setsid udhcpc -f -i "$MGMT_IF" -t 4 -T 3 -A 10 -p "$RUN/udhcpc-mgmt.pid" \
+		-s /usr/lib/cheryl/udhcpc-mgmt -x "hostname:$UPLINK_HOSTNAME" \
+		< /dev/null > /dev/null 2>&1 &
+}
+
+do_start() {
+	# Bring Ethernet up early so its link state is known when roles are set
+	ip link set eth0 up 2>/dev/null
+	wait_for_adapters
+	do_roles
+	mgmt_start
+	lan_up
+	do_firewall
+	ap_start
+	[ -f "$RUN/boot.time" ] || echo "BOOT_READY=$(cut -d' ' -f1 /proc/uptime)" > "$RUN/boot.time"
+	uplink_start
+	if ! pid_alive "$RUN/portal-watch.pid"; then
+		setsid /usr/sbin/cheryl portal watch < /dev/null > /dev/null 2>&1 &
+	fi
+	if ! pid_alive "$RUN/extras.pid"; then
+		setsid /usr/sbin/cheryl-extras run < /dev/null > /dev/null 2>&1 &
+	fi
+}
+
+do_stop() {
+	kill_pidfile "$RUN/portal-watch.pid"
+	kill_pidfile "$RUN/extras.pid"
+	/usr/sbin/cheryl-extras vpn-down > /dev/null 2>&1
+	kill_pidfile "$RUN/udhcpc-mgmt.pid"
+	uplink_stop
+	ap_stop
+	kill_pidfile "$RUN/dnsmasq.pid"
+}
+
+cmd=$1
+[ $# -gt 0 ] && shift
+case "$cmd" in
+	start) do_start ;;
+	stop) do_stop ;;
+	restart) do_stop; sleep 1; rm -f "$RUN/roles"; load_settings; do_start ;;
+	roles) do_roles; cat "$RUN/roles" ;;
+	lan) lan_up ;;
+	dns) dns_start ;;
+	lan-readdress) lan_readdress ;;
+	ap)
+		case "$1" in
+			start) ap_start ;;
+			stop) ap_stop ;;
+			restart|'') ap_restart ;;
+		esac
+		;;
+	uplink)
+		case "$1" in
+			start) uplink_start ;;
+			stop) uplink_stop ;;
+			restart|'') uplink_restart ;;
+		esac
+		;;
+	firewall) do_firewall ;;
+	shape) do_shape ;;
+	portal)
+		case "$1" in
+			check|'') portal_check ;;
+			watch) portal_watch ;;
+			kick) portal_kick ;;
+		esac
+		;;
+	status) do_status ;;
+	get)
+		case "$1" in *[!A-Z0-9_]*|'') die "bad setting name: $1" ;; esac
+		eval "printf '%s\n' \"\${$1}\""
+		;;
+	set)
+		[ $# -eq 2 ] || die "usage: cheryl set KEY VALUE"
+		setting_set "$1" "$2"
+		;;
+	unset) setting_unset "$1" ;;
+	factory-reset)
+		log "factory reset"
+		# Stop the extras first, or they'd save usage again on the way down
+		kill_pidfile "$RUN/extras.pid"
+		usleep 500000
+		# Everything you set: settings, networks, logins, VPN, usage, blocklist
+		rm -rf "${CONF_DIR:?}"/*
+		sync
+		reboot
+		;;
+	*)
+		sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+		exit 1
+		;;
+esac

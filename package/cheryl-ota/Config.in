@@ -1,0 +1,16 @@
+config BR2_PACKAGE_CHERYL_OTA
+	bool "cheryl-ota (A/B over-the-air updates)"
+	depends on BR2_USE_MMU # fork()
+	help
+	  Over-the-air updates for Cheryl's iPhone. The SD card gets two
+	  system slots (A and B). scripts/ota-push.sh on the build host
+	  writes a new build into the slot that isn't running over SSH,
+	  and the Pi boots it once with the firmware's "tryboot" mode. If
+	  the new system passes its health check it becomes permanent;
+	  if it fails, hangs or loses power, the Pi comes back on the old
+	  slot.
+
+	  Turning this off removes the update tools and the hardware
+	  watchdog daemon, and builds the plain 3-partition SD card.
+
+	  See docs/ota.md.

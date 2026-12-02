@@ -1,0 +1,430 @@
+#!/bin/sh
+# cheryl-ota: A/B over-the-air updates. See docs/ota.md.
+#
+# Run on the router. scripts/ota-push.sh on the build host drives the
+# update steps over SSH; boot-check runs at every boot from S98ota.
+#
+#   cheryl-ota status                 slots, versions and the last result
+#   cheryl-ota prepare                print the target slot (the one not running)
+#   cheryl-ota write-root SHA256 SIZE VERSION   gzip'd rootfs on stdin -> target
+#   cheryl-ota write-boot             tar of kernel files on stdin -> boot/<slot>/
+#   cheryl-ota activate [--direct] [--test-fail|--test-hang]
+#                                     reboot into the target slot once
+#   cheryl-ota boot-check             health check, then commit or roll back
+#   cheryl-ota pull-check             look for a newer signed release at OTA_PULL_URL
+#   cheryl-ota pull-install           download, verify and activate it
+#
+# Slot state lives on the boot partition: config.txt names the committed
+# slot (os_prefix=a/ or b/), tryboot.txt the one to try once. History and
+# the last result live in /data/ota.
+
+[ -f /etc/cheryl/ota.conf ] && . /etc/cheryl/ota.conf
+. /usr/lib/cheryl/common.sh
+load_settings
+
+STATE_DIR=/data/ota
+STATE=$STATE_DIR/state
+BOOTMNT=/run/cheryl/boot
+mkdir -p "$STATE_DIR" "$RUN"
+
+olog() {
+	logger -t cheryl-ota -- "$*"
+	echo "cheryl-ota: $*" >&2
+}
+
+odie() {
+	olog "error: $*"
+	exit 1
+}
+
+cmdline_arg() {
+	for a in $(cat /proc/cmdline); do
+		case "$a" in "$1"=*) echo "${a#*=}"; return ;; esac
+	done
+}
+
+has_flag() {
+	grep -qw "$1" /proc/cmdline
+}
+
+other() { [ "$1" = a ] && echo b || echo a; }
+slot_dev() { [ "$1" = a ] && echo "$OTA_DEV_A" || echo "$OTA_DEV_B"; }
+
+current_slot() {
+	s=$(cmdline_arg cheryl.slot)
+	[ -n "$s" ] || odie "not booted from an A/B image (no cheryl.slot)"
+	echo "$s"
+}
+
+boot_mount() { # boot_mount ro|rw
+	mkdir -p "$BOOTMNT"
+	if mountpoint -q "$BOOTMNT"; then
+		mount -o "remount,$1" "$BOOTMNT"
+	else
+		mount -t vfat -o "$1" "$OTA_BOOT_DEV" "$BOOTMNT" || odie "can't mount $OTA_BOOT_DEV"
+	fi
+}
+
+boot_umount() {
+	sync
+	mountpoint -q "$BOOTMNT" && umount "$BOOTMNT"
+}
+
+# Slot named by os_prefix= in a firmware config file
+prefix_of() {
+	sed -n 's:^os_prefix=\([ab]\)/.*:\1:p' "$1" 2>/dev/null | tail -n 1
+}
+
+committed_slot() {
+	boot_mount ro
+	prefix_of "$BOOTMNT/config.txt"
+}
+
+state_get() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null; }
+
+state_set() { # state_set KEY=VALUE ... (replaces the whole file)
+	tmp=$STATE.tmp
+	for kv in "$@"; do echo "$kv"; done > "$tmp"
+	sync
+	mv -f "$tmp" "$STATE"
+	sync
+}
+
+history() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$STATE_DIR/history"
+	tail -n 50 "$STATE_DIR/history" > "$STATE_DIR/history.tmp" && mv -f "$STATE_DIR/history.tmp" "$STATE_DIR/history"
+	sync
+}
+
+dev_size() {
+	n=$(basename "$1")
+	echo $(( $(cat "/sys/class/block/$n/size") * 512 ))
+}
+
+# ---------------------------------------------------------------------------
+
+do_status() {
+	cur=$(current_slot)
+	com=$(committed_slot)
+	boot_umount
+	echo "running=$cur"
+	echo "committed=$com"
+	echo "version_a=$(cat "$STATE_DIR/version.a" 2>/dev/null || echo unknown)"
+	echo "version_b=$(cat "$STATE_DIR/version.b" 2>/dev/null || echo unknown)"
+	echo "running_version=$(cat /etc/cheryl/version 2>/dev/null)"
+	[ -f "$STATE" ] && sed 's/^/state_/' "$STATE"
+	echo "last_events:"
+	tail -n 5 "$STATE_DIR/history" 2>/dev/null | sed 's/^/  /'
+}
+
+do_prepare() {
+	cur=$(current_slot)
+	tgt=$(other "$cur")
+	dev=$(slot_dev "$tgt")
+	echo "TARGET=$tgt"
+	echo "TARGET_DEV=$dev"
+	echo "TARGET_SIZE=$(dev_size "$dev")"
+}
+
+do_write_root() {
+	sha=$1 size=$2 ver=$3
+	[ -n "$sha" ] && [ -n "$size" ] || odie "usage: write-root SHA256 SIZE VERSION"
+	cur=$(current_slot)
+	tgt=$(other "$cur")
+	dev=$(slot_dev "$tgt")
+	grep -q "^$dev " /proc/mounts && odie "$dev is mounted"
+	[ "$size" -le "$(dev_size "$dev")" ] || odie "image ($size bytes) is bigger than slot $tgt"
+	olog "writing slot $tgt ($dev), $size bytes"
+	rm -f "$STATE_DIR/version.$tgt"
+	gunzip -c | dd of="$dev" bs=1M conv=fsync 2>/dev/null || odie "write failed"
+	sync
+	echo 3 > /proc/sys/vm/drop_caches
+	got=$(head -c "$size" "$dev" | sha256sum | cut -d' ' -f1)
+	[ "$got" = "$sha" ] || odie "checksum mismatch on slot $tgt (got $got)"
+	echo "$ver" > "$STATE_DIR/version.$tgt"
+	sync
+	history "wrote slot $tgt, version $ver"
+	olog "slot $tgt written and verified"
+}
+
+do_write_boot() {
+	cur=$(current_slot)
+	tgt=$(other "$cur")
+	stage=$RUN/ota-boot
+	rm -rf "$stage"
+	mkdir -p "$stage"
+	tar -x -C "$stage" || odie "bad boot files archive"
+	[ -f "$stage/cmdline.txt.in" ] || odie "archive has no cmdline.txt.in"
+	sed -e "s:@ROOT@:$(slot_dev "$tgt"):" -e "s:@SLOT@:$tgt:" \
+		"$stage/cmdline.txt.in" > "$stage/cmdline.txt"
+	rm -f "$stage/cmdline.txt.in"
+	boot_mount rw
+	rm -rf "$BOOTMNT/$tgt.new"
+	cp -r "$stage" "$BOOTMNT/$tgt.new" || { boot_umount; odie "copy to boot partition failed"; }
+	sync
+	rm -rf "$BOOTMNT/$tgt"
+	mv "$BOOTMNT/$tgt.new" "$BOOTMNT/$tgt"
+	boot_umount
+	rm -rf "$stage"
+	history "wrote boot files for slot $tgt"
+	olog "boot files for slot $tgt in place"
+}
+
+do_activate() {
+	direct=0
+	test=''
+	for a in "$@"; do
+		case "$a" in
+			--direct) direct=1 ;;
+			--test-fail) test=cheryl.ota_fail ;;
+			--test-hang) test=cheryl.ota_hang ;;
+		esac
+	done
+	cur=$(current_slot)
+	tgt=$(other "$cur")
+	[ -n "$(cat "$STATE_DIR/version.$tgt" 2>/dev/null)" ] || odie "slot $tgt has no verified system; push one first"
+	boot_mount rw
+	[ -f "$BOOTMNT/$tgt/cmdline.txt" ] || { boot_umount; odie "slot $tgt has no boot files"; }
+	if [ -n "$test" ]; then
+		# Test builds only: make the trial boot fail its check, or hang
+		sed -i "s/\$/ $test=1/" "$BOOTMNT/$tgt/cmdline.txt"
+	fi
+	sed "s:^os_prefix=.*:os_prefix=$tgt/:" "$BOOTMNT/config.txt" > "$BOOTMNT/tryboot.txt"
+	if [ $direct = 1 ]; then
+		cp "$BOOTMNT/config.txt" "$BOOTMNT/config-prev.txt"
+		cp "$BOOTMNT/tryboot.txt" "$BOOTMNT/config.txt"
+	fi
+	mode=tryboot
+	[ $direct = 1 ] && mode=direct
+	state_set "RESULT=pending" "MODE=$mode" "FROM=$cur" "TO=$tgt" \
+		"VERSION=$(cat "$STATE_DIR/version.$tgt")" "TRIAL_BOOTED=0" "SINCE=$(date +%s)"
+	history "activating slot $tgt ($mode${test:+, $test})"
+	if [ $direct = 0 ] && [ "$OTA_TRYBOOT" = flagfile ]; then
+		: > "$BOOTMNT/TRYBOOT"
+	fi
+	boot_umount
+	olog "rebooting into slot $tgt ($mode)"
+	# If stopping services or the normal shutdown gets stuck, force the
+	# reboot after 60 s (seen once in QEMU right after a power cut)
+	if [ $direct = 0 ] && [ "$OTA_TRYBOOT" = firmware ]; then
+		force='/usr/sbin/cheryl-reboot "0 tryboot"'
+	else
+		force='reboot -f'
+	fi
+	setsid sh -c "sleep 60; sync; $force" < /dev/null > /dev/null 2>&1 &
+	/etc/init.d/S41cheryl stop > /dev/null 2>&1
+	sync
+	mount -o remount,ro /data 2>/dev/null
+	if [ $direct = 0 ] && [ "$OTA_TRYBOOT" = firmware ]; then
+		/usr/sbin/cheryl-reboot "0 tryboot"
+	else
+		reboot
+	fi
+}
+
+# Called early at boot (S03ota): note that a trial boot really started
+do_mark_boot() {
+	cur=$(current_slot) || exit 0
+	[ "$(state_get RESULT)" = pending ] || exit 0
+	if [ "$(state_get TO)" = "$cur" ]; then
+		sed -i 's/^TRIAL_BOOTED=0$/TRIAL_BOOTED=1/' "$STATE"
+		sync
+		# Safety net: if nothing confirms or rejects this trial boot in time
+		# (boot-check stuck, a service wedged without hanging the kernel),
+		# reboot; the firmware then goes back to the committed slot
+		setsid sh -c "sleep $(( ${OTA_HEALTH_TIMEOUT:-120} + 180 )); /usr/sbin/cheryl-ota trial-timeout" \
+			< /dev/null > /dev/null 2>&1 &
+	fi
+}
+
+do_trial_timeout() {
+	cur=$(current_slot) || exit 0
+	[ "$(state_get RESULT)" = pending ] && [ "$(state_get TO)" = "$cur" ] || exit 0
+	olog "trial of slot $cur never confirmed; rebooting into the committed slot"
+	history "trial of slot $cur timed out, rebooting"
+	sync
+	reboot
+}
+
+healthy() {
+	[ -f "$RUN/roles" ] || { echo "router never assigned interfaces"; return 1; }
+	. "$RUN/roles"
+	if [ -n "$AP_IF" ]; then
+		grep -q "AP_STATE='up'" "$RUN/ap.state" 2>/dev/null || { echo "access point not up"; return 1; }
+	fi
+	pid_alive "$RUN/httpd.pid" || { echo "web page not running"; return 1; }
+	pid_alive "$RUN/dnsmasq.pid" || { echo "dnsmasq not running"; return 1; }
+	touch "$STATE_DIR/.w" && rm -f "$STATE_DIR/.w" || { echo "/data not writable"; return 1; }
+	has_flag cheryl.ota_fail=1 && { echo "test: forced health-check failure"; return 1; }
+	return 0
+}
+
+do_boot_check() {
+	cur=$(current_slot) || exit 0
+	com=$(committed_slot)
+	boot_umount
+	result=$(state_get RESULT)
+	to=$(state_get TO)
+
+	if [ "$result" != pending ]; then
+		exit 0
+	fi
+
+	if [ "$cur" != "$to" ]; then
+		# We wanted slot $to but are running the old one
+		if [ "$(state_get TRIAL_BOOTED)" = 1 ]; then
+			why="slot $to started but never confirmed (hang, watchdog reset or power loss)"
+		elif [ "$(state_get MODE)" = tryboot ]; then
+			why="firmware didn't boot slot $to; it may not support tryboot (try activate --direct)"
+		else
+			why="slot $to didn't come up"
+		fi
+		boot_mount rw
+		rm -f "$BOOTMNT/tryboot.txt" "$BOOTMNT/TRYBOOT"
+		if [ -f "$BOOTMNT/config-prev.txt" ]; then
+			rm -f "$BOOTMNT/config-prev.txt"
+		fi
+		boot_umount
+		state_set "RESULT=rolled-back" "FROM=$(state_get FROM)" "TO=$to" "REASON=$why" "SINCE=$(date +%s)"
+		history "ROLLED BACK to slot $cur: $why"
+		olog "rolled back to slot $cur: $why"
+		exit 0
+	fi
+
+	# Trial boot of the new slot: wait for the router to come up
+	if has_flag cheryl.ota_hang=1; then
+		olog "test: simulating a hang, not confirming slot $cur"
+		exit 0
+	fi
+	n=0
+	while :; do
+		why=$(healthy) && break
+		n=$((n + 5))
+		if [ $n -ge "${OTA_HEALTH_TIMEOUT:-120}" ] || has_flag cheryl.ota_fail=1; then
+			boot_mount rw
+			rm -f "$BOOTMNT/tryboot.txt" "$BOOTMNT/TRYBOOT"
+			if [ -f "$BOOTMNT/config-prev.txt" ]; then
+				mv -f "$BOOTMNT/config-prev.txt" "$BOOTMNT/config.txt"
+			fi
+			boot_umount
+			state_set "RESULT=rolled-back" "FROM=$(state_get FROM)" "TO=$cur" \
+				"REASON=health check failed: $why" "SINCE=$(date +%s)"
+			history "ROLLED BACK from slot $cur: health check failed: $why"
+			olog "health check failed ($why); rebooting into slot $(other "$cur")"
+			sync
+			reboot
+			exit 0
+		fi
+		sleep 5
+	done
+
+	boot_mount rw
+	if [ "$com" != "$cur" ]; then
+		cp "$BOOTMNT/tryboot.txt" "$BOOTMNT/config.txt.new" &&
+			mv -f "$BOOTMNT/config.txt.new" "$BOOTMNT/config.txt"
+	fi
+	rm -f "$BOOTMNT/tryboot.txt" "$BOOTMNT/TRYBOOT" "$BOOTMNT/config-prev.txt"
+	boot_umount
+	ver=$(state_get VERSION)
+	state_set "RESULT=ok" "FROM=$(state_get FROM)" "TO=$cur" "VERSION=$ver" "SINCE=$(date +%s)"
+	history "COMMITTED slot $cur, version $ver"
+	olog "slot $cur passed its health check and is now permanent"
+}
+
+# ---------------------------------------------------------------------------
+# Pulling releases (OTA from anywhere)
+#
+# A release is four files next to each other at OTA_PULL_URL:
+#   cheryl-ota.manifest      KEY=value lines (VERSION, BUILD_EPOCH, ROOTFS_*,
+#                            BOOT_*), see scripts/ota-release.sh
+#   cheryl-ota.manifest.sig  Ed25519 signature of the manifest
+#   rootfs.ext4.gz, ota-boot.tar
+# Only a manifest signed by the key built into the image is trusted; the
+# files it names are then checked against its SHA-256 sums.
+# ---------------------------------------------------------------------------
+
+PULL=$RUN/ota-pull
+PUBKEY=/etc/cheryl/ota_signing.pub
+
+pull_state() { # pull_state KEY=VALUE...
+	for kv in "$@"; do echo "$kv"; done | sed "s/=\(.*\)/='\1'/" > "$RUN/ota-pull.state.tmp"
+	mv -f "$RUN/ota-pull.state.tmp" "$RUN/ota-pull.state"
+}
+
+mf() { # mf KEY: value from the verified manifest
+	sed -n "s/^$1=\([A-Za-z0-9._+-]*\)\$/\1/p" "$PULL/cheryl-ota.manifest" | head -n 1
+}
+
+fetch() { # fetch NAME OUT
+	curl -fsSL --retry 2 --connect-timeout 20 --max-time 1800 -o "$2" "${OTA_PULL_URL%/}/$1"
+}
+
+do_pull_check() {
+	[ -f "$PUBKEY" ] || { pull_state OTA_ERROR="no signing key in this image" OTA_CHECKED="$(date +%s)"; odie "no signing key in this image"; }
+	rm -rf "$PULL"
+	mkdir -p "$PULL"
+	if ! fetch cheryl-ota.manifest "$PULL/cheryl-ota.manifest" ||
+	   ! fetch cheryl-ota.manifest.sig "$PULL/cheryl-ota.manifest.sig"; then
+		pull_state OTA_ERROR="couldn't download the release from $OTA_PULL_URL" OTA_CHECKED="$(date +%s)"
+		odie "download failed"
+	fi
+	if ! openssl pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin \
+		-in "$PULL/cheryl-ota.manifest" -sigfile "$PULL/cheryl-ota.manifest.sig" > /dev/null 2>&1; then
+		pull_state OTA_ERROR="release signature is not valid; ignored" OTA_CHECKED="$(date +%s)"
+		odie "bad signature on the release manifest"
+	fi
+	ver=$(mf VERSION)
+	epoch=$(mf BUILD_EPOCH)
+	mine=$(cat /etc/cheryl/build-epoch 2>/dev/null || echo 0)
+	if [ -n "$epoch" ] && [ "$epoch" -gt "$mine" ]; then
+		pull_state OTA_AVAILABLE=1 OTA_NEW_VERSION="$ver" OTA_CHECKED="$(date +%s)"
+		olog "update available: $ver"
+		echo "available $ver"
+		return 0
+	fi
+	pull_state OTA_AVAILABLE=0 OTA_NEW_VERSION="$ver" OTA_CHECKED="$(date +%s)"
+	echo "up to date ($ver)"
+	return 1
+}
+
+do_pull_install() {
+	do_pull_check > /dev/null || { [ "$1" = --force ] || odie "nothing newer to install"; }
+	ver=$(mf VERSION)
+	cur=$(current_slot)
+	tgt=$(other "$cur")
+	olog "installing $ver from $OTA_PULL_URL into slot $tgt"
+	pull_state OTA_AVAILABLE=1 OTA_NEW_VERSION="$ver" OTA_INSTALLING=1
+	# The system image streams straight onto the idle slot; write-root
+	# checks its SHA-256 afterwards
+	if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 3600 \
+		"${OTA_PULL_URL%/}/$(mf ROOTFS_FILE)" |
+		"$0" write-root "$(mf ROOTFS_SHA256)" "$(mf ROOTFS_SIZE)" "$ver"; then
+		pull_state OTA_ERROR="download or check of the system image failed" OTA_AVAILABLE=1 OTA_NEW_VERSION="$ver"
+		odie "system image failed"
+	fi
+	fetch "$(mf BOOT_FILE)" "$PULL/boot.tar" || odie "boot files download failed"
+	[ "$(sha256sum "$PULL/boot.tar" | cut -d' ' -f1)" = "$(mf BOOT_SHA256)" ] || odie "boot files checksum mismatch"
+	"$0" write-boot < "$PULL/boot.tar" || odie "boot files failed"
+	rm -rf "$PULL"
+	history "pulled $ver from $OTA_PULL_URL"
+	"$0" activate
+}
+
+cmd=$1
+[ $# -gt 0 ] && shift
+case "$cmd" in
+	status) do_status ;;
+	prepare) do_prepare ;;
+	write-root) do_write_root "$@" ;;
+	write-boot) do_write_boot ;;
+	activate) do_activate "$@" ;;
+	mark-boot) do_mark_boot ;;
+	trial-timeout) do_trial_timeout ;;
+	boot-check) do_boot_check ;;
+	pull-check) do_pull_check ;;
+	pull-install) do_pull_install "$@" ;;
+	*)
+		sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+		exit 1
+		;;
+esac

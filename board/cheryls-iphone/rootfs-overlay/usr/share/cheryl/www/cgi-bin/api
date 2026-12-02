@@ -1,0 +1,388 @@
+#!/bin/sh
+# JSON API for the settings page. Runs under BusyBox httpd as root.
+#
+#   POST action=login (user, pass) | logout
+#   GET  ?action=status | scan | networks
+#   POST action=join | forget | portal-check | ap | shaping | mac |
+#        admin-password | restart | reboot | factory-reset |
+#        extras (toggles) | vpn-config | adblock-update | usage-reset |
+#        ota-check | ota-install
+#   GET  ?action=usage
+#
+# Everything but login needs the session cookie a login sets. It lasts a
+# year, so each device logs in once.
+#
+# POSTs must use Content-Type application/x-cheryl (a type browsers won't
+# send cross-site without a CORS preflight we never allow), so a web page
+# a client visits can't change router settings behind your back.
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+reply() { # reply STATUS JSON
+	printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1" "$2"
+	exit 0
+}
+
+ok() { reply '200 OK' "{\"ok\":true${1:+,$1}}"; }
+COOKIE_HDR=''
+reply_cookie() { # reply_cookie STATUS JSON (with Set-Cookie)
+	printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n%s\r\n\r\n%s\n' "$1" "$COOKIE_HDR" "$2"
+	exit 0
+}
+fail() { reply "${2:-400 Bad Request}" "{\"ok\":false,\"error\":$(json_str "$1")}"; }
+
+# Reject DNS-rebinding requests: Host must be the router itself.
+host=${HTTP_HOST%:*}
+case "$host" in
+	"$LAN_IP"|"$LAN_ADDR"|"$LAN_ALT_ADDR"|cruise-wifi.com|www.cruise-wifi.com|cheryl.lan|router.lan|localhost|127.0.0.1|10.0.2.15|'') ;;
+	*) [ -e "$RUN/debug" ] || fail "unexpected host" '403 Forbidden' ;;
+esac
+
+BODY=''
+if [ "$REQUEST_METHOD" = POST ]; then
+	case "$CONTENT_TYPE" in
+		application/x-cheryl*) ;;
+		*) fail "bad content type" '403 Forbidden' ;;
+	esac
+	[ "${CONTENT_LENGTH:-0}" -le 8192 ] 2>/dev/null || fail "request too large"
+	BODY=$(head -c "${CONTENT_LENGTH:-0}")
+fi
+
+# param NAME: URL-decoded value from the query string or POST body
+param() {
+	v=$(printf '&%s&%s&' "$QUERY_STRING" "$BODY" | tr -d '\r\n' |
+		sed -n "s/.*&$1=\([^&]*\)&.*/\1/p" | sed 's/+/%20/g')
+	[ -n "$v" ] && httpd -d "$v"
+}
+
+# Printable text only: no control characters (newlines would break the
+# generated config files).
+is_text() {
+	[ "$(printf '%s' "$1" | tr -d '\040-\176\200-\377'; echo x)" = x ]
+}
+
+is_uint() {
+	case "$1" in ''|*[!0-9]*) return 1 ;; esac
+	[ ${#1} -le 7 ]
+}
+
+bg() { # run a command after the reply has gone out
+	setsid sh -c "sleep 1; $*" < /dev/null > /dev/null 2>&1 &
+}
+
+WPA="wpa_cli -p $WPA_CTRL -i $UP_IF"
+
+wifi_uplink() {
+	[ "$UP_TYPE" = wifi ] && [ -n "$UP_IF" ] || fail "no Wi-Fi uplink adapter"
+}
+
+action=$(param action)
+
+# --- Login ---------------------------------------------------------------
+session_token() {
+	printf '%s' "${HTTP_COOKIE:-}" | tr ';' '\n' | sed -n 's/^ *cw_session=\([0-9a-f]\{32\}\) *$/\1/p' | head -n 1
+}
+
+logged_in() {
+	t=$(session_token)
+	[ -n "$t" ] && [ -f "$SESSIONS" ] && grep -q "^$t " "$SESSIONS"
+}
+
+if [ "$action" = login ]; then
+	[ "$REQUEST_METHOD" = POST ] || fail "use POST" '405 Method Not Allowed'
+	user=$(param user)
+	pass=$(param pass)
+	if [ "$user" != "$ADMIN_USER" ] || [ "$(pass_hash "$pass")" != "$ADMIN_PASS_SHA" ]; then
+		sleep 2   # slow down guessing
+		log "web: failed admin login from $REMOTE_ADDR"
+		fail "wrong user name or password" '401 Unauthorized'
+	fi
+	tok=$(hexdump -n 16 -v -e '/1 "%02x"' /dev/urandom)
+	mkdir -p "$CONF_DIR"
+	{ [ -f "$SESSIONS" ] && tail -n 49 "$SESSIONS"; echo "$tok $(date +%s) $REMOTE_ADDR"; } > "$SESSIONS.tmp"
+	chmod 600 "$SESSIONS.tmp"
+	mv -f "$SESSIONS.tmp" "$SESSIONS"
+	sync
+	log "web: admin login from $REMOTE_ADDR"
+	COOKIE_HDR="Set-Cookie: cw_session=$tok; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict"
+	reply_cookie '200 OK' '{"ok":true}'
+fi
+
+logged_in || reply '401 Unauthorized' '{"ok":false,"error":"login required","login":true}'
+
+if [ "$action" = logout ]; then
+	t=$(session_token)
+	grep -v "^$t " "$SESSIONS" > "$SESSIONS.tmp"; mv -f "$SESSIONS.tmp" "$SESSIONS"
+	COOKIE_HDR="Set-Cookie: cw_session=; Max-Age=0; Path=/"
+	reply_cookie '200 OK' '{"ok":true}'
+fi
+
+if [ "$REQUEST_METHOD" != POST ]; then
+	case "$action" in
+		status|'')
+			reply '200 OK' "$(/usr/sbin/cheryl status)"
+			;;
+		scan)
+			wifi_uplink
+			$WPA scan > /dev/null 2>&1
+			# Results usually land in 2-4 s; wait up to 10 s for the first ones
+			n=0
+			while [ $n -lt 10 ]; do
+				sleep 1
+				n=$((n + 1))
+				[ $n -ge 3 ] && [ "$($WPA scan_results 2>/dev/null | wc -l)" -gt 1 ] && break
+			done
+			$WPA scan_results 2>/dev/null | sed 1d | sort -t "$(printf '\t')" -k3,3nr |
+				awk -F'\t' '$5 != "" && !seen[$5]++' > "$RUN/scan.txt"
+			out='{"ok":true,"networks":['
+			first=1
+			while IFS="$(printf '\t')" read -r bssid freq sig flags ssid; do
+				[ -z "$ssid" ] && continue
+				case "$ssid" in *'\x00'*) continue ;; esac
+				sec=open
+				case "$flags" in *WPA*|*RSN*|*SAE*) sec=psk ;; esac
+				case "$flags" in *EAP*) sec=eap ;; esac
+				[ $first = 1 ] || out="$out,"
+				first=0
+				out="$out{\"ssid\":$(json_str "$ssid"),\"signal\":$sig,\"freq\":$freq,\"security\":\"$sec\"}"
+			done < "$RUN/scan.txt"
+			reply '200 OK' "$out]}"
+			;;
+		usage)
+			reply '200 OK' "$(/usr/sbin/cheryl-extras usage-json)"
+			;;
+		networks)
+			wifi_uplink
+			out='{"ok":true,"networks":['
+			first=1
+			while IFS="$(printf '\t')" read -r id ssid bssid flags; do
+				[ $first = 1 ] || out="$out,"
+				first=0
+				cur=false
+				case "$flags" in *CURRENT*) cur=true ;; esac
+				out="$out{\"id\":$id,\"ssid\":$(json_str "$ssid"),\"current\":$cur}"
+			done <<-EOF
+			$($WPA list_networks 2>/dev/null | sed 1d)
+			EOF
+			reply '200 OK' "$out]}"
+			;;
+		*)
+			fail "unknown action"
+			;;
+	esac
+fi
+
+case "$action" in
+	join)
+		wifi_uplink
+		ssid=$(param ssid)
+		psk=$(param psk)
+		hidden=$(param hidden)
+		[ -n "$ssid" ] && [ ${#ssid} -le 32 ] && is_text "$ssid" || fail "network name must be 1 to 32 characters"
+		if [ -n "$psk" ]; then
+			is_text "$psk" && [ ${#psk} -ge 8 ] && [ ${#psk} -le 63 ] ||
+				fail "password must be 8 to 63 characters"
+		fi
+		ssid_hex=$(printf '%s' "$ssid" | hexdump -v -e '/1 "%02x"')
+		# Replace an existing entry for the same network
+		$WPA list_networks | sed 1d | while IFS="$(printf '\t')" read -r id s rest; do
+			[ "$s" = "$ssid" ] && $WPA remove_network "$id" > /dev/null
+		done
+		id=$($WPA add_network | tail -n 1)
+		is_uint "$id" || fail "could not add network" '500 Internal Server Error'
+		$WPA set_network "$id" ssid "$ssid_hex" > /dev/null
+		if [ -n "$psk" ]; then
+			hex=$(wpa_passphrase "$ssid" "$psk" | sed -n 's/^[[:space:]]*psk=\([0-9a-f]\{64\}\)$/\1/p')
+			[ -n "$hex" ] || fail "could not hash password" '500 Internal Server Error'
+			$WPA set_network "$id" psk "$hex" > /dev/null
+		else
+			$WPA set_network "$id" key_mgmt NONE > /dev/null
+		fi
+		[ "$hidden" = 1 ] && $WPA set_network "$id" scan_ssid 1 > /dev/null
+		# Newest choice wins when several saved networks are in range
+		prio=$($WPA list_networks | sed 1d | wc -l)
+		$WPA set_network "$id" priority "$prio" > /dev/null
+		$WPA select_network "$id" > /dev/null
+		$WPA save_config > /dev/null
+		sync
+		log "web: joining '$ssid'"
+		ok "\"id\":$id"
+		;;
+	forget)
+		wifi_uplink
+		id=$(param id)
+		is_uint "$id" || fail "bad network id"
+		$WPA remove_network "$id" > /dev/null
+		$WPA save_config > /dev/null
+		sync
+		ok
+		;;
+	portal-check)
+		st=$(/usr/sbin/cheryl portal check)
+		ok "\"state\":$(json_str "$st")"
+		;;
+	ap)
+		ssid=$(param ssid)
+		psk=$(param psk)
+		band=$(param band)
+		country=$(param country)
+		[ -n "$ssid" ] && [ ${#ssid} -le 32 ] && is_text "$ssid" || fail "network name must be 1 to 32 characters"
+		[ -z "$psk" ] || { is_text "$psk" && [ ${#psk} -ge 8 ] && [ ${#psk} -le 63 ]; } ||
+			fail "password must be 8 to 63 characters"
+		case "$band" in 5|2.4) ;; *) fail "band must be 5 or 2.4" ;; esac
+		echo "$country" | grep -Eq '^[A-Z]{2}$' || fail "country must be a two-letter code like CA"
+		setting_set AP_SSID "$ssid"
+		[ -n "$psk" ] && setting_set AP_PSK "$psk"
+		setting_set AP_BAND "$band"
+		setting_set COUNTRY "$country"
+		bg /usr/sbin/cheryl ap restart
+		ok
+		;;
+	shaping)
+		mode=$(param mode)
+		ttl=$(param fix_ttl)
+		case "$mode" in fixed|auto|'') ;; *) fail "mode must be fixed or auto" ;; esac
+		case "$ttl" in 0|1) ;; *) fail "fix_ttl must be 0 or 1" ;; esac
+		if [ "$mode" = auto ]; then
+			for k in min_down max_down min_up max_up; do
+				eval "v_$k=\$(param $k)"
+				eval "is_uint \"\$v_$k\"" || fail "speeds must be whole numbers in kbit/s"
+			done
+			[ "$v_min_down" -ge 100 ] && [ "$v_min_up" -ge 100 ] || fail "minimums must be at least 100 kbit/s"
+			[ "$v_max_down" -gt "$v_min_down" ] && [ "$v_max_up" -gt "$v_min_up" ] ||
+				fail "each maximum must be above its minimum"
+			setting_set SHAPE_MODE auto
+			setting_set AUTO_MIN_DOWN_KBIT "$v_min_down"
+			setting_set AUTO_MAX_DOWN_KBIT "$v_max_down"
+			setting_set AUTO_MIN_UP_KBIT "$v_min_up"
+			setting_set AUTO_MAX_UP_KBIT "$v_max_up"
+		else
+			down=$(param down)
+			up=$(param up)
+			is_uint "$down" && is_uint "$up" || fail "speeds must be whole numbers in kbit/s"
+			setting_set SHAPE_MODE fixed
+			setting_set SHAPE_DOWN_KBIT "$down"
+			setting_set SHAPE_UP_KBIT "$up"
+		fi
+		setting_set FIX_TTL "$ttl"
+		/usr/sbin/cheryl shape
+		/usr/sbin/cheryl firewall
+		ok
+		;;
+	extras)
+		# Any of: adblock, usage, autoreconnect, vpn = 0|1; ota_pull = off|check|auto
+		changed=''
+		for k in adblock usage autoreconnect vpn; do
+			v=$(param $k)
+			[ -z "$v" ] && continue
+			case "$v" in 0|1) ;; *) fail "$k must be 0 or 1" ;; esac
+			case $k in
+				adblock) setting_set ADBLOCK_ENABLE "$v" ;;
+				usage) setting_set USAGE_ENABLE "$v" ;;
+				autoreconnect) setting_set AUTORECONNECT_ENABLE "$v" ;;
+				vpn) setting_set VPN_ENABLE "$v" ;;
+			esac
+			changed="$changed $k"
+		done
+		v=$(param ota_pull)
+		if [ -n "$v" ]; then
+			case "$v" in off|check|auto) setting_set OTA_PULL "$v"; changed="$changed ota" ;; *) fail "ota_pull must be off, check or auto" ;; esac
+		fi
+		log "web: extras changed:$changed"
+		case "$changed" in *usage*) bg "/usr/sbin/cheryl firewall; /usr/sbin/cheryl-extras usage-sample" ;; esac
+		case "$changed" in *adblock*)
+			if [ "$(param adblock)" = 1 ] && [ ! -s "$CONF_DIR/adblock.hosts" ]; then
+				bg "/usr/sbin/cheryl-extras adblock-update"
+			else
+				bg /usr/sbin/cheryl dns
+			fi ;;
+		esac
+		case "$changed" in *vpn*|*autoreconnect*) bg "/usr/sbin/cheryl-extras tick" ;; esac
+		case "$changed" in *ota*) rm -f "$RUN/ota-pull.checked" ;; esac
+		ok
+		;;
+	vpn-config)
+		conf=$(param config)
+		[ ${#conf} -le 4000 ] || fail "configuration too long"
+		printf '%s\n' "$conf" | tr -d '\r' > "$RUN/wg0.new"
+		grep -q '^\[Interface\]' "$RUN/wg0.new" && grep -q '^\[Peer\]' "$RUN/wg0.new" &&
+			grep -qi '^[[:space:]]*PrivateKey' "$RUN/wg0.new" && grep -qi '^[[:space:]]*Endpoint' "$RUN/wg0.new" ||
+			{ rm -f "$RUN/wg0.new"; fail "that doesn't look like a WireGuard configuration ([Interface], [Peer], PrivateKey, Endpoint)"; }
+		mkdir -p "$CONF_DIR"
+		chmod 600 "$RUN/wg0.new"
+		mv -f "$RUN/wg0.new" "$CONF_DIR/wg0.conf"
+		sync
+		log "web: VPN configuration saved"
+		bg "/usr/sbin/cheryl-extras vpn-down; /usr/sbin/cheryl-extras tick"
+		ok
+		;;
+	adblock-update)
+		n=$(/usr/sbin/cheryl-extras adblock-update 2>/dev/null) || fail "couldn't update the blocklist (online, and ad blocking on?)"
+		ok "\"count\":$(json_str "$n")"
+		;;
+	usage-reset)
+		/usr/sbin/cheryl-extras usage-reset
+		ok
+		;;
+	ota-check)
+		[ -x /usr/sbin/cheryl-ota ] || fail "this build has no OTA"
+		r=$(/usr/sbin/cheryl-ota pull-check 2>&1 | tail -n 1)
+		ok "\"result\":$(json_str "$r")"
+		;;
+	ota-install)
+		[ -x /usr/sbin/cheryl-ota ] || fail "this build has no OTA"
+		bg /usr/sbin/cheryl-ota pull-install
+		ok
+		;;
+	admin-password)
+		new=$(param new)
+		[ ${#new} -ge 8 ] && [ ${#new} -le 64 ] && is_text "$new" || fail "password must be 8 to 64 characters"
+		setting_set ADMIN_PASS_SHA "$(pass_hash "$new")"
+		# Sign out every other device
+		t=$(session_token)
+		grep "^$t " "$SESSIONS" > "$SESSIONS.tmp"; mv -f "$SESSIONS.tmp" "$SESSIONS"
+		sync
+		log "web: admin password changed"
+		ok
+		;;
+	mac)
+		mode=$(param mode)
+		case "$mode" in
+			hardware) mac='' ;;
+			random) mac=$(random_mac) ;;
+			client)
+				mac=$(awk -v ip="$REMOTE_ADDR" '$1 == ip { print $4 }' /proc/net/arp)
+				valid_mac "$mac" || fail "could not find this device's MAC address"
+				;;
+			custom)
+				mac=$(param mac | tr 'A-F-' 'a-f:')
+				valid_mac "$mac" || fail "not a valid unicast MAC address"
+				;;
+			*) fail "unknown mode" ;;
+		esac
+		if [ -n "$mac" ]; then
+			setting_set UPLINK_MAC "$mac"
+		else
+			setting_unset UPLINK_MAC
+		fi
+		bg /usr/sbin/cheryl uplink restart
+		ok "\"mac\":$(json_str "${mac:-$(iface_perm_mac "$UP_IF")}")"
+		;;
+	restart)
+		bg /usr/sbin/cheryl restart
+		ok
+		;;
+	reboot)
+		bg reboot
+		ok
+		;;
+	factory-reset)
+		[ "$(param confirm)" = yes ] || fail "confirm=yes required"
+		bg /usr/sbin/cheryl factory-reset
+		ok
+		;;
+	*)
+		fail "unknown action"
+		;;
+esac

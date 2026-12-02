@@ -1,0 +1,217 @@
+#!/bin/sh
+# Test lab for the QEMU image, built from mac80211_hwsim virtual radios.
+#
+#   wlan0, wlan1   the router's AP and uplink (left in the main namespace)
+#   wlan2          "Lab-Hotel": open, captive portal, 10.88.0.0/24
+#   wlan4          "Lab-Ship": WPA2, no portal, 192.168.77.0/24 (the same
+#                  subnet as the router's LAN, to test automatic readdressing)
+#   wlan3          a phone that joins the router's AP
+#
+# The hotel namespace also holds the "internet": 203.0.113.10, which serves
+# Apple's captive portal check page. Every DNS name resolves to it.
+#
+#   cheryl-lab start | stop | phone-restart | phone-renew
+#   cheryl-lab speed KBIT  limit Lab-Ship to KBIT kbit/s with a deep queue,
+#                        like a busy ship link (0 = no limit)
+#   cheryl-lab login     sign in to the Lab-Hotel portal as the phone would
+#   cheryl-lab logout    forget every signed-in MAC (portal comes back)
+
+. /usr/lib/cheryl/common.sh
+load_settings
+
+LAB=/usr/share/cheryl-lab
+R=/run/lab
+H="ip netns exec hotel"
+P="ip netns exec phone"
+SHIP_PSK='shipshape2026'
+
+to_ns() { # to_ns IFACE NS
+	phy=$(basename "$(readlink "/sys/class/net/$1/phy80211")")
+	iw phy "$phy" set netns name "$2"
+}
+
+hotel_start() {
+	$H ip link set lo up
+	$H ip addr add 203.0.113.10/32 dev lo
+	$H ip addr add 203.0.113.11/32 dev lo
+	$H ip link set wlan2 up
+	$H ip addr add 10.88.0.1/24 dev wlan2
+	$H ip link set wlan4 up
+	$H ip addr add 192.168.77.1/24 dev wlan4
+	home_start
+
+	cat > $R/hotel.conf <<-EOT
+	interface=wlan2
+	driver=nl80211
+	ssid=Lab-Hotel
+	country_code=$COUNTRY
+	hw_mode=g
+	channel=1
+	EOT
+	cat > $R/ship.conf <<-EOT
+	interface=wlan4
+	driver=nl80211
+	ssid=Lab-Ship
+	country_code=$COUNTRY
+	hw_mode=g
+	channel=11
+	wpa=2
+	wpa_key_mgmt=WPA-PSK
+	rsn_pairwise=CCMP
+	wpa_passphrase=$SHIP_PSK
+	EOT
+	$H hostapd -B -P $R/hotel-hostapd.pid $R/hotel.conf $R/ship.conf > $R/hotel-hostapd.log 2>&1
+
+	cat > $R/hotel-dnsmasq.conf <<-EOT
+	interface=wlan2
+	interface=wlan4
+	interface=veth-hotel
+	bind-interfaces
+	no-resolv
+	address=/#/203.0.113.10
+	dhcp-range=10.88.0.100,10.88.0.200,1h
+	dhcp-range=192.168.77.100,192.168.77.200,1h
+	dhcp-leasefile=$R/hotel.leases
+	pid-file=$R/hotel-dnsmasq.pid
+	EOT
+	$H dnsmasq -C $R/hotel-dnsmasq.conf
+	$H nft -f $LAB/portal.nft
+	$H httpd -p 10.88.0.1:80 -h $LAB/portal
+	$H httpd -p 192.168.77.1:80 -h $LAB/portal
+	# The "internet": Apple's check page, a 2 MB file, a CGI that echoes the
+	# caller's address (shows whether traffic came through the VPN), an ad
+	# blocklist, all served from /run/lab/internet
+	mkdir -p $R/internet/cgi-bin
+	cp $LAB/internet/* $R/internet/ 2>/dev/null
+	cp $LAB/internet-cgi/* $R/internet/cgi-bin/
+	dd if=/dev/zero of=$R/internet/2mb.bin bs=1k count=2048 2>/dev/null
+	$H httpd -p 203.0.113.10:80 -h $R/internet
+	setsid $H nc -ll -p 8080 -e $LAB/redirect < /dev/null > /dev/null 2>&1 &
+	# Download source for fair-sharing tests (phone runs iperf3 -R)
+	$H iperf3 -s -D -B 203.0.113.10 > /dev/null 2>&1
+}
+
+# "Home": a WireGuard server behind the internet, for VPN tests.
+# 198.51.100.2 in its own namespace, reached through the hotel (veth).
+home_start() {
+	ip netns add home
+	ip link add veth-hotel type veth peer name veth-home
+	ip link set veth-hotel netns hotel
+	ip link set veth-home netns home
+	$H ip addr add 198.51.100.1/24 dev veth-hotel
+	$H ip link set veth-hotel up
+	$H sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+	O="ip netns exec home"
+	$O ip link set lo up
+	$O ip addr add 198.51.100.2/24 dev veth-home
+	$O ip link set veth-home up
+	$O ip route add default via 198.51.100.1
+	$O sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+	modprobe -q wireguard
+	umask 077
+	wg genkey > $R/wg-server.key
+	wg pubkey < $R/wg-server.key > $R/wg-server.pub
+	wg genkey > $R/wg-router.key
+	wg pubkey < $R/wg-router.key > $R/wg-router.pub
+	umask 022
+	$O ip link add wg0 type wireguard
+	$O wg set wg0 listen-port 51820 private-key $R/wg-server.key \
+		peer "$(cat $R/wg-router.pub)" allowed-ips 10.66.66.2/32
+	$O ip addr add 10.66.66.1/24 dev wg0
+	$O ip link set wg0 up
+	$O nft -f - <<-EOT
+	table ip nat {
+		chain post {
+			type nat hook postrouting priority srcnat;
+			oifname "veth-home" masquerade
+		}
+	}
+	EOT
+	# What you'd paste into the page (scripts/vpn-server-setup.sh prints the same shape)
+	cat > $R/wg-client.conf <<-EOT
+	[Interface]
+	PrivateKey = $(cat $R/wg-router.key)
+	Address = 10.66.66.2/32
+	DNS = 198.51.100.1
+
+	[Peer]
+	PublicKey = $(cat $R/wg-server.pub)
+	Endpoint = 198.51.100.2:51820
+	AllowedIPs = 0.0.0.0/0
+	PersistentKeepalive = 25
+	EOT
+}
+
+phone_start() {
+	ssid_hex=$(printf '%s' "$AP_SSID" | hexdump -v -e '/1 "%02x"')
+	cat > $R/phone-wpa.conf <<-EOT
+	ctrl_interface=$R/phone-wpa
+	network={
+	    ssid=$ssid_hex
+	    psk="$AP_PSK"
+	}
+	EOT
+	$P ip link set lo up
+	$P ip link set wlan3 up
+	$P wpa_supplicant -B -i wlan3 -c $R/phone-wpa.conf -P $R/phone-wpa.pid > /dev/null
+	setsid $P udhcpc -f -i wlan3 -t 3 -T 2 -A 3 -p $R/phone-udhcpc.pid \
+		-s $LAB/phone-udhcpc -x hostname:lab-phone < /dev/null > /dev/null 2>&1 &
+}
+
+phone_stop() {
+	kill_pidfile $R/phone-udhcpc.pid
+	kill_pidfile $R/phone-wpa.pid
+	rm -f $R/phone.state
+}
+
+case "$1" in
+	start)
+		mkdir -p $R
+		modprobe mac80211_hwsim radios=5 || exit 1
+		n=0
+		while [ ! -e /sys/class/net/wlan4 ] && [ $n -lt 50 ]; do usleep 100000; n=$((n + 1)); done
+		ip netns add hotel
+		ip netns add phone
+		to_ns wlan2 hotel
+		to_ns wlan4 hotel
+		to_ns wlan3 phone
+		hotel_start
+		phone_start
+		;;
+	stop)
+		phone_stop
+		for p in $R/*.pid; do kill_pidfile "$p"; done
+		;;
+	phone-restart)
+		load_settings
+		phone_stop
+		phone_start
+		;;
+	phone-renew)
+		pid=$(cat $R/phone-udhcpc.pid 2>/dev/null)
+		[ -n "$pid" ] && kill -USR2 "$pid" && usleep 200000 && kill -USR1 "$pid"
+		;;
+	login)
+		# The phone's request goes through the router's NAT, so the hotel
+		# authorizes the router's uplink MAC, exactly as on a real trip.
+		$P wget -q -T 10 -O - http://10.88.0.1/cgi-bin/login | sed -n 's:.*<h1>\(.*\)</h1>.*:\1:p'
+		cheryl portal kick
+		;;
+	speed)
+		$H tc qdisc del dev wlan4 root 2>/dev/null
+		if [ "${2:-0}" -gt 0 ]; then
+			$H tc qdisc add dev wlan4 root tbf rate "${2}kbit" burst 16kb latency 500ms
+			echo "Lab-Ship limited to $2 kbit/s"
+		else
+			echo "Lab-Ship unlimited"
+		fi
+		;;
+	logout)
+		$H nft flush set ip portal authed && echo "Lab-Hotel forgot every MAC"
+		cheryl portal kick
+		;;
+	*)
+		echo "usage: $0 start|stop|phone-restart|phone-renew|speed|login|logout" >&2
+		exit 1
+		;;
+esac

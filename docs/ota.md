@@ -89,6 +89,14 @@ still rolls back (the old `config.txt` is restored), but a hang would keep
 rebooting into the new slot until you fix it by hand. So prefer tryboot if
 it works.
 
+## Pulling updates from GitHub
+
+Besides pushing from brian-server, the router can pull signed releases over
+HTTPS from anywhere (Extras, "Updates from GitHub"). `scripts/ota-release.sh`
+packages and signs a build; `cheryl-ota pull-check` / `pull-install` verify
+the Ed25519-signed manifest against the key built into the image, then
+install through the same tryboot path. See docs/extras.md.
+
 ## Turning it off
 
 OTA is the Buildroot option `BR2_PACKAGE_CHERYL_OTA` (menu: External

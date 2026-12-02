@@ -103,6 +103,12 @@ settings persistence across reboots and factory reset.
 To click through it yourself (SSH tunnel, things to try), see
 [docs/qemu-lab.md](docs/qemu-lab.md).
 
+## Extras
+
+Ad blocking, data usage per device, auto-reconnect, VPN home and updates
+from GitHub releases: each a switch on the page, off by default. See
+[docs/extras.md](docs/extras.md), including their measured cost.
+
 ## OTA updates
 
 With `BR2_PACKAGE_CHERYL_OTA` (on by default for now), the card has two

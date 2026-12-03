@@ -198,6 +198,9 @@ stage1() {
 	api_post join "ssid=Lab-Ship&psk=shipshape2026" > /dev/null
 	within 45 "uplink joins WPA2 Lab-Ship (192.168.77.x)" t_joined 192.168.77
 	within 20 "LAN moves to 10.177.77.1 to avoid the clash" t_lan_moved
+	# The AP restarts right after the LAN moves; let the phone drop off first,
+	# or the next check sees its old connection and the renew comes too early
+	sleep 5
 	within 30 "phone reconnects to the AP" sh -c "$P wpa_cli -p /run/lab/phone-wpa -i wlan3 status | grep -q wpa_state=COMPLETED"
 	cheryl-lab phone-renew
 	within 40 "phone gets a 10.177.77.x lease" t_phone_lan 10.177.77
@@ -255,7 +258,8 @@ stage1() {
 	extras 'vpn=1'
 	within 60 "VPN tunnel up" t_vpn_up
 	within 20 "with VPN the internet sees your home (198.51.100.2)" t_seen_as 198.51.100.2
-	check "DNS goes through the tunnel" t_dns_via_vpn
+	# vpn-up rewrites the DNS config just after the tunnel appears: allow a moment
+	within 10 "DNS goes through the tunnel" t_dns_via_vpn
 	within 30 "status shows the VPN" status_has '"vpn_state":"up"'
 	extras 'vpn=0'
 	within 60 "VPN off again" t_vpn_off

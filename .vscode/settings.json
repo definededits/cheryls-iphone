@@ -1,0 +1,25 @@
+{
+  // Keep VS Code out of the huge generated trees. Without this the C/C++
+  // extension indexes the whole kernel and toolchain in buildroot/, dl/ and
+  // output*/ and can use 10+ GB of RAM.
+  "files.watcherExclude": {
+    "**/output*/**": true,
+    "**/dl/**": true,
+    "**/buildroot/**": true
+  },
+  "search.exclude": {
+    "**/output*": true,
+    "**/dl": true,
+    "**/buildroot": true
+  },
+  "files.exclude": {
+    "**/output*": true,
+    "**/dl": true
+  },
+  "C_Cpp.files.exclude": {
+    "**/output*": true,
+    "**/dl": true,
+    "**/buildroot": true
+  },
+  "C_Cpp.workspaceParsingPriority": "low"
+}

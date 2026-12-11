@@ -12,7 +12,7 @@
 #   AP       hostapd stops serving, so the network disappears.
 #
 # Always on (not a setting): it only acts when something is missing for
-# two ticks in a row, then restarts just that part, at most every 3 min.
+# two ticks in a row, then restarts just that part, at most once a minute.
 #
 # Sourced by /usr/sbin/cheryl-extras, after autoreconnect.sh (it uses
 # wd_strike / wd_clear from there).
@@ -21,7 +21,7 @@
 #   adapters_tick       check the AP and the uplink, restart what's broken
 #   adapters_uplink_ok  uplink still has its MAC and CAKE
 #   adapters_ap_ok      hostapd running and the interface still an AP
-#   adapters_fix ROLE   restart ROLE, unless it was restarted < 3 min ago
+#   adapters_fix ROLE   restart ROLE, unless it was restarted < 1 min ago
 
 adapters_uplink_ok() {
 	iface_exists "$UP_IF" || return 0 # gone for now; check when it's back
@@ -40,9 +40,10 @@ adapters_ap_ok() {
 }
 
 adapters_fix() { # adapters_fix ap|uplink
-	last=$(cat "$RUN/adapters.$1" 2>/dev/null || echo 0)
 	up=$(cut -d. -f1 /proc/uptime)
-	[ $((up - last)) -ge 180 ] || return 0
+	if [ -f "$RUN/adapters.$1" ]; then
+		[ $((up - $(cat "$RUN/adapters.$1"))) -ge 60 ] || return 0
+	fi
 	echo "$up" > "$RUN/adapters.$1"
 	log "adapter check: the $1 adapter lost its setup (USB reset?), restarting the $1"
 	/usr/sbin/cheryl "$1" restart > /dev/null 2>&1

@@ -15,6 +15,7 @@
 #   adblock.sh        ADBLOCK_ENABLE        ad and tracker blocking (dnsmasq)
 #   usage.sh          USAGE_ENABLE          data used per device
 #   autoreconnect.sh  AUTORECONNECT_ENABLE  uplink watchdog: rejoin, renew, restart
+#   adapters.sh       (always on)           redo AP/uplink setup after a USB reset
 #   vpn.sh            VPN_ENABLE            all LAN traffic through WireGuard
 #   ota-pull.sh       OTA_PULL              updates from GitHub (see cheryl-ota)
 #
@@ -29,7 +30,7 @@ online() {
 	[ "$(sed -n "s/^STATE='\(.*\)'/\1/p" "$RUN/portal.state" 2>/dev/null)" = online ]
 }
 
-for extra in adblock usage autoreconnect vpn ota-pull; do
+for extra in adblock usage autoreconnect adapters vpn ota-pull; do
 	. "/usr/lib/cheryl/extras/$extra.sh"
 done
 
@@ -37,7 +38,7 @@ done
 # The loop: one tick every 20 s
 # ---------------------------------------------------------------------------
 #
-#   every tick (20 s)     auto-reconnect check, VPN up/down
+#   every tick (20 s)     auto-reconnect and adapter checks, VPN up/down
 #   every 3rd  (1 min)    sample data usage
 #   every 15th (5 min)    save data usage to /data, OTA check
 #   every 30th (10 min)   refresh the blocklist if it is due
@@ -49,6 +50,7 @@ run() {
 	while :; do
 		load_settings
 		watchdog_tick
+		adapters_tick
 		vpn_tick
 		[ $((tick % 3)) = 0 ] && usage_sample
 		[ $((tick % 15)) = 0 ] && usage_save
@@ -78,6 +80,6 @@ case "$cmd" in
 	vpn-up) vpn_up ;;
 	vpn-down) vpn_down ;;
 	vpn-status) vpn_status ;;
-	tick) watchdog_tick; vpn_tick; usage_sample ;;
+	tick) watchdog_tick; adapters_tick; vpn_tick; usage_sample ;;
 	*) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

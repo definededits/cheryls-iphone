@@ -88,6 +88,13 @@ ap_start() {
 		return 0
 	fi
 	iw reg set "$COUNTRY" 2>/dev/null
+	# If this adapter was the uplink before a role change it still has the
+	# uplink's (maybe cloned) MAC: give it back its own address.
+	perm=$(cat "$RUN/permmac.$AP_IF" 2>/dev/null)
+	if [ -n "$perm" ] && [ "$(iface_mac "$AP_IF")" != "$perm" ]; then
+		ip link set "$AP_IF" down 2>/dev/null
+		ip link set "$AP_IF" address "$perm" 2>/dev/null
+	fi
 	ip link set "$AP_IF" up 2>/dev/null
 	for attempt in "5 1" "5 0" "2.4 0"; do
 		set -- $attempt

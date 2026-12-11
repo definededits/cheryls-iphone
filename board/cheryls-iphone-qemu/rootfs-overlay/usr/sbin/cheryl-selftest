@@ -133,6 +133,7 @@ t_rebind() {
 }
 t_mac_is() { [ "$(mac_now)" = "$1" ]; }
 t_shape() { tc qdisc show dev "$IFB" | grep -q '20Mbit' && tc qdisc show dev wlan1 | grep -q '5Mbit'; }
+t_ap_restarted() { p=$(cat /run/cheryl/hostapd.pid 2>/dev/null); [ -n "$p" ] && [ "$p" != "$1" ] && kill -0 "$p" && t_ap_5ghz; }
 t_setting() { [ "$(cheryl get "$1")" = "$2" ]; }
 t_lan_moved() { ip -4 addr show dev br-lan | grep -q 'inet 10.177.77.1/24'; }
 t_ap_ssid() { hostapd_cli -p "$HOSTAPD_CTRL" -i wlan0 status | grep -q "^ssid\[0\]=$1\$"; }
@@ -171,6 +172,17 @@ stage1() {
 	within 20 "phone logs in to the portal" t_phone_login
 	within 20 "router sees the internet after login" portal_is online
 	within 20 "phone reaches the internet" t_phone_online
+
+	# A USB adapter that drops out and comes back has lost its setup:
+	# the adapter check in cheryl-extras puts it back
+	tc qdisc del dev wlan1 root 2> /dev/null
+	tc qdisc del dev wlan1 ingress 2> /dev/null
+	within 90 "CAKE restored after the uplink loses it" t_cake_up
+	within 45 "back online after the uplink restart" portal_is online
+	old=$(cat /run/cheryl/hostapd.pid)
+	kill "$old"
+	within 90 "AP restarted after hostapd stops" t_ap_restarted "$old"
+	within 60 "phone rejoins the AP" t_phone_online
 
 	# The hotel forgets the login (session expired): the page says so
 	cheryl-lab logout > /dev/null

@@ -31,6 +31,12 @@ watchdog_tick() {
 	st=$(wpa_cli -p "$WPA_CTRL" -i "$UP_IF" status 2>/dev/null | sed -n 's/^wpa_state=//p')
 	if [ "$st" != COMPLETED ]; then
 		n=$(wd_strike assoc)
+		# wpa_supplicant can be wrong about it (see etc/modprobe.d/
+		# brcmfmac.conf). Never cut a link that still works.
+		if [ "$n" -ge 3 ] && [ "$(/usr/sbin/cheryl portal check)" = online ]; then
+			wd_clear assoc
+			return 0
+		fi
 		if [ "$n" = 3 ]; then
 			log "auto-reconnect: not associated for 1 min ($st), rescanning"
 			wpa_cli -p "$WPA_CTRL" -i "$UP_IF" reassociate > /dev/null
